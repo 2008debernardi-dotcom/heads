@@ -47,6 +47,7 @@ KEY_LVM="$paramsdir/kexec_key_lvm.txt"
 if [ ! -r "$KEY_DEVICES" ]; then
 	DIE "No devices defined for disk encryption"
 fi
+require_boot_usb_for_sealing
 key_devices=$(cut -d\  -f1 "$KEY_DEVICES" | tr '\n' ' ')
 DEBUG "Devices defined for disk encryption: $key_devices"
 

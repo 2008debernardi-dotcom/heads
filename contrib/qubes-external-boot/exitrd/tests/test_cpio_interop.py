@@ -16,8 +16,25 @@ sys.modules[spec.name] = b
 spec.loader.exec_module(b)
 
 
+def find_gnu_cpio():
+    executable = shutil.which('cpio')
+    if executable:
+        executable = os.path.abspath(executable)
+        try:
+            version = subprocess.run([executable, '--version'], stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if version.returncode == 0 and b'GNU cpio' in version.stdout:
+            return executable
+    return None
+
+
+GNU_CPIO = find_gnu_cpio()
+
+
 class CpioInteropTest(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('cpio'), 'cpio not installed locally')
+    @unittest.skipUnless(GNU_CPIO, 'GNU cpio not available locally')
     def test_normalized_mount_permissions_extract_without_setuid(self):
         entries = {'.': b.Entry('.', stat.S_IFDIR | 0o700),
                    'usr': b.Entry('usr', stat.S_IFDIR | 0o755),
@@ -29,7 +46,7 @@ class CpioInteropTest(unittest.TestCase):
         archive = b.pack_newc(normalized)
         b.parse_newc(archive)  # Final archive still passes the strict reader.
         with tempfile.TemporaryDirectory() as tmp:
-            extracted = subprocess.run(['cpio', '--quiet', '-id', '--no-preserve-owner', '--no-absolute-filenames'],
+            extracted = subprocess.run([GNU_CPIO, '--quiet', '-id', '--no-preserve-owner', '--no-absolute-filenames'],
                                        input=archive, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        cwd=tmp, timeout=10)
             self.assertEqual(extracted.returncode, 0, extracted.stderr)
@@ -38,7 +55,7 @@ class CpioInteropTest(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
                 self.assertEqual(path.read_bytes(), entries[name].data)
 
-    @unittest.skipUnless(shutil.which('cpio'), 'cpio not installed locally')
+    @unittest.skipUnless(GNU_CPIO, 'GNU cpio not available locally')
     def test_generated_archive_lists_and_extracts_with_gnu_cpio(self):
         entries = {
             '.': b.Entry('.', stat.S_IFDIR | 0o700),
@@ -48,11 +65,11 @@ class CpioInteropTest(unittest.TestCase):
         }
         archive = b.pack_newc(entries)
         with tempfile.TemporaryDirectory() as tmp:
-            listed = subprocess.run(['cpio', '--quiet', '-it'], input=archive,
+            listed = subprocess.run([GNU_CPIO, '--quiet', '-it'], input=archive,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=tmp, timeout=10)
             self.assertEqual(listed.returncode, 0, listed.stderr)
             self.assertEqual(set(listed.stdout.decode().splitlines()), set(entries))
-            extracted = subprocess.run(['cpio', '--quiet', '-id', '--no-preserve-owner', '--no-absolute-filenames'],
+            extracted = subprocess.run([GNU_CPIO, '--quiet', '-id', '--no-preserve-owner', '--no-absolute-filenames'],
                                        input=archive, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        cwd=tmp, timeout=10)
             self.assertEqual(extracted.returncode, 0, extracted.stderr)

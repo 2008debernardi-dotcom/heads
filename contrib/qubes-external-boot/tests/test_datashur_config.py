@@ -9,7 +9,7 @@ CONFIG = Path(__file__).resolve().parents[1] / 'datashur/99-datashur-maint.conf'
 class DatashurConfigTests(unittest.TestCase):
     def filter(self, declaration):
         script = declaration + '\nsource "$1"\nprintf "%s\\n" "${install_items[*]}"\n'
-        result = subprocess.run(['bash', '-euc', script, 'test-config', str(CONFIG)],
+        result = subprocess.run(['bash', '-peuc', script, 'test-config', str(CONFIG)],
                                 check=True, capture_output=True, text=True, timeout=5)
         return result.stdout.split()
 
@@ -27,6 +27,19 @@ class DatashurConfigTests(unittest.TestCase):
                          ['/bin/true', '/bin/false'])
         self.assertEqual(self.filter('install_items=""'), [])
         self.assertEqual(self.filter('unset install_items'), [])
+
+    def test_empty_filter_skips_dracut_install_multiple(self):
+        for declaration in ('unset install_items', 'install_items=""',
+                            'install_items=(/etc/crypttab /etc/crypttab)'):
+            with self.subTest(declaration=declaration):
+                # dracut 103 dispatches on the array length before word-splitting.
+                script = declaration + '''
+source "$1"
+if ((${#install_items[@]})); then exit 1; fi
+'''
+                result = subprocess.run(['bash', '-pec', script, 'test', str(CONFIG)],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == '__main__':

@@ -159,7 +159,7 @@ while true; do
 			umount /boot 2>/dev/null
 		fi
 		# mount newly selected /boot device
-		if ! mount -o ro $SELECTED_FILE /boot 2>/tmp/error; then
+		if ! mount -o ro "$SELECTED_FILE" /boot 2>/tmp/error; then
 			ERROR=$(cat /tmp/error)
 			whiptail_error --title 'ERROR: unable to mount /boot' \
 				--msgbox "    $ERROR\n\n" 0 80
@@ -168,6 +168,9 @@ while true; do
 
 		set_config /etc/config.user "CONFIG_BOOT_DEV" "$SELECTED_FILE"
 		combine_configs
+		if [ "${HEADS_REPORT_BOOT_SELECTION:-n}" = y ]; then
+			printf 'selected\n' >&3
+		fi
 
 		whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
 			--msgbox "The /boot device was successfully changed to $SELECTED_FILE" 0 80

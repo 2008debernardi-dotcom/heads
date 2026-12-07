@@ -223,6 +223,11 @@ only for the expected module set.
 When `CONFIG_BOOT_USB_STORAGE=y`, normal boot discovery loads the USB drivers
 through `insmod.sh`, which measures them into PCR 5. This also requires sealing
 against the actual PCR 5 on boards without a USB keyboard, libata, or HOTP token.
+Before saving DUK settings or changing a key slot, Heads checks that optional
+USB loading completed. A failed or interrupted load can leave a partial PCR
+measurement even if another attempt succeeds. Reboot before resealing in
+that case. An absent drive after a successful module load does not mark the
+measurements incomplete.
 Loading these drivers does not select the USB live boot path or extend PCR 4
 with `usb` or `recovery`. Normal boot and recovery keep their existing PCR 4
 handling. Changing the firmware, saved configuration, or module loading order

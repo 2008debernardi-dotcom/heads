@@ -2,9 +2,16 @@
 # Build-time module only: none of this code runs during boot.
 check() { return 0; }
 depends() { echo 'crypt systemd-cryptsetup i18n qubes-pciback'; }
+installkernel() {
+    if [[ ${kernel_only:-} == yes ]]; then
+        dfatal 'datashur-maint requires a full initramfs build to include the LUKS header.'
+        return 1
+    fi
+}
 install() {
     . /usr/local/lib/datashur-maint/common.sh || exit 1
     ulimit -c 0 || exit 1
+    ds_build_lock || exit 1
     ds_build_guard || exit 1
     inst_dir /luks || exit 1
     inst_dir /etc || exit 1

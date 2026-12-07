@@ -2,12 +2,15 @@
 """Narrow, code-only V56 migration. Generate the standalone delivery first."""
 import base64
 from datetime import datetime, timezone
+import errno
+import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import resource
+import shlex
 import signal
 import stat
 import sys
@@ -19,6 +22,15 @@ if 'core' not in globals():
     _spec.loader.exec_module(core)
 
 DATASHUR_FILES = {}  # populated by make-local-delivery.py
+PREVIOUS_COMMON = ''  # populated by make-local-delivery.py
+# Exact installed R6 inventory from commit 93b1228e1a1ea15dacc95c6b5148e45110fe71d0.
+PREVIOUS_EXITRD_HASHES = {
+    'payload-builder.py': 'e7bd294f143f3b65123ccd77929cd71dafe27d2c02ac5442be966e189e10a137',
+    'candidate-verify.py': 'c42acca4120cd4f947299ff44c36ab66fadf0d19a12f0e78d895616ee7c6670e',
+    'header-verify.sh': '6df89797893455c1bac645773e8c3c25e2e2d2300b898a252e72f00fdba1e2fc',
+    'stage-exitrd.sh': '47b82b7d68559e4766915833d1b3cb9e349694f9dceb1bfab46810b3d104439a',
+    'module-setup.sh': '98ef51a2d1c99a4bf096ea883e01115da0011159646f8e4cb4352f07f057164d',
+}
 OLD_EXITRD_HASHES = {
     'payload-builder.py': '4b6e9473a12319f36edf2ffff75a495793bbd0845804edf514ce2ac9c736b8cd',
     'candidate-verify.py': '3af341d46416a750cda3b91f87a93c51a92251c4be382938244774274acbb9b5',
@@ -33,15 +45,20 @@ DS_TARGETS = {
     'datashur-maint': Path('/usr/local/sbin/datashur-maint'),
 }
 BACKUP_ROOT = Path('/var/lib/v56-maint-r6')
+ARCHIVE_ROOT = Path('/var/lib/v56-maint-r6-archive')
+RETAINED_MANIFEST = '.v56-r6-archived-manifest'
 PROC = Path('/proc')
 GATE = b'#!/bin/bash\nprintf "V56: code migration incomplete; run the recorded rollback before building.\\n" >&2\nexit 1\n'
 PENDING = {'prepared', 'applying', 'rolling-back'}
-STATES = PENDING | {'applied', 'rolled-back'}
+STATES = PENDING | {'applied', 'rolled-back', 'cancelled'}
 MAX_BACKUP = 4 * 1024 * 1024
-PROFILE_PAIRS = {('original-v56', 'original-r4'), ('reviewed-public', 'original-r4'),
-                 # The trial installer adds current exitrd to either old CLI.
-                 ('original-v56', 'fixed'), ('reviewed-public', 'fixed'),
-                 ('reviewed-r6', 'fixed')}
+PREVIOUS_PROFILE_PAIRS = {('original-v56', 'original-r4'), ('reviewed-public', 'original-r4'),
+                          ('original-v56', 'previous-r6'), ('reviewed-public', 'previous-r6'),
+                          ('reviewed-r6', 'previous-r6')}
+PROFILE_PAIRS = PREVIOUS_PROFILE_PAIRS | {
+    # The trial installer can add current exitrd to each older complete CLI.
+    ('original-v56', 'fixed'), ('reviewed-public', 'fixed'), ('reviewed-r6', 'fixed'),
+    ('reviewed-r6-hardened', 'fixed')}
 
 
 def need(condition, message):
@@ -81,7 +98,7 @@ def identify_datashur(data):
     files = {str(p): core.sha(data[p]) for p in DS_TARGETS.values() if p != core.COMMON}
     matches = [p['name'] for p in core.BASELINE_PROFILES
                if p['common_sha256'] == core.sha(normalized) and p['files'] == files]
-    need(len(matches) == 1 and matches[0] in {'original-v56', 'reviewed-public', 'reviewed-r6'},
+    need(len(matches) == 1 and matches[0] in {'original-v56', 'reviewed-public', 'reviewed-r6', 'reviewed-r6-hardened'},
          'Backup maintenance sources do not match one reviewed profile.')
     return matches[0], identifiers
 
@@ -89,9 +106,40 @@ def identify_datashur(data):
 def identify_exitrd(data):
     if all(data[p] == b for p, b in core.targets().items()):
         return 'fixed'
+    if all(core.sha(data[p]) == PREVIOUS_EXITRD_HASHES[p.name] for p in core.targets()):
+        return 'previous-r6'
     need(all(core.sha(data[p]) == OLD_EXITRD_HASHES[p.name] for p in core.targets()),
          'Exitrd sources are unknown or mixed.')
     return 'original-r4'
+
+
+def previous_target_hashes(identifiers):
+    source = PREVIOUS_COMMON
+    for key, value in identifiers.items():
+        marker = '<' + key + '>'
+        need(source.count(marker) == 1, 'Incomplete historical R6 UUID template.')
+        source = source.replace(marker, value)
+    normalized, retained = core.normalize_common(source.encode())
+    profiles = [p for p in core.BASELINE_PROFILES if p['name'] == 'reviewed-r6']
+    need(len(profiles) == 1 and retained == identifiers
+         and core.sha(normalized) == profiles[0]['common_sha256'], 'Historical R6 profile differs.')
+    hashes = {Path(path): value for path, value in profiles[0]['files'].items()}
+    hashes[core.COMMON] = core.sha(source.encode())
+    hashes.update({p: PREVIOUS_EXITRD_HASHES[p.name] for p in core.targets()})
+    need(set(hashes) == set(DS_TARGETS.values()) | set(core.targets()), 'Incomplete historical R6 inventory.')
+    return hashes
+
+
+def backup_delivery(record, identifiers=None):
+    if identifiers is None:
+        saved_common = base64.b64decode(record['files'][str(core.COMMON)]['old'], validate=True)
+        _, identifiers = core.normalize_common(saved_common)
+    hashes = {Path(path): item['new_sha256'] for path, item in record['files'].items()}
+    if hashes == {p: core.sha(data) for p, data in desired(identifiers).items()}:
+        return 'current'
+    need(hashes == previous_target_hashes(identifiers),
+         'Backup targets do not match one complete current or historical R6 delivery.')
+    return 'previous-r6'
 
 
 def require_private(path, directory=False):
@@ -102,11 +150,16 @@ def require_private(path, directory=False):
          and (directory or info.st_nlink == 1), f'Backup is not root-private: {path}.')
 
 
-def process_identity(pid):
+def process_fields(pid):
     # The parenthesized process name is arbitrary bytes; numeric fields are ASCII.
     fields = (PROC / str(pid) / 'stat').read_bytes().rsplit(b') ', 1)[-1].split()
     need(len(fields) >= 20 and fields[1].isdigit() and fields[19].isdigit(),
          'Cannot inspect the process ancestry.')
+    return fields
+
+
+def process_identity(pid):
+    fields = process_fields(pid)
     return int(fields[1]), fields[19].decode('ascii')
 
 
@@ -179,7 +232,7 @@ def own_sudo_wrapper(process, argv, comm, invocation):
 
 
 def processes_idle():
-    busy = re.compile(r'^(?:dracut(?:[-.].*)?|qubes-dom0-update|dnf(?:[0-9]+)?|yum|rpm|kernel-install|'
+    busy = re.compile(r'^(?:dracut(?:[-.].*)?|qubes-dom0-update|dnf(?:[0-9]+|-3)?|yum|rpm|kernel-install|'
                       r'datashur-maint|(?:v56-)?exitrd(?:-(?:integration-)?r[456]|-auto|-next)?\.py|v56-maint-r6\.py)$')
     own = ancestors()
     invocation = [word for word in (PROC / str(os.getpid()) / 'cmdline').read_bytes().split(b'\0') if word]
@@ -194,6 +247,8 @@ def processes_idle():
                 if int(process.name) == os.getpid() or own_sudo_wrapper(process, argv, comm, invocation):
                     continue
             names = command_names(argv, comm)
+            if any(busy.fullmatch(name) for name in names) and process_fields(int(process.name))[0] == b'Z':
+                continue  # Exited processes cannot write; do not wait for their parent to reap.
         except (FileNotFoundError, ProcessLookupError):
             continue
         need(not any(busy.fullmatch(name) for name in names),
@@ -205,58 +260,210 @@ def idle():
     processes_idle()
 
 
-def backup_path(path):
+def backup_path(path, *, archived=False):
     path = Path(path)
-    need(path.is_absolute() and path.parent == BACKUP_ROOT and
+    root = ARCHIVE_ROOT if archived else BACKUP_ROOT
+    need(path.is_absolute() and path.parent == root and
          re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,100}', path.name) is not None,
-         f'Backup must be a direct child of {BACKUP_ROOT}.')
+         f'Backup must be a direct child of {root}.')
     core.trusted_parents(path)
     return path
 
 
-def active_records():
+def active_records(*, durable=False):
     if not os.path.lexists(BACKUP_ROOT):
         return {}
     require_private(BACKUP_ROOT, directory=True)
     records = {}
     for path in BACKUP_ROOT.iterdir():
         record = load_backup(path)
-        if record is not None and record['state'] != 'rolled-back':
+        if durable and record is None and os.path.lexists(path / RETAINED_MANIFEST):
+            # An in-place archive may have renamed the manifest without yet
+            # syncing this directory. Complete that step before a new transaction.
+            record = load_backup(path, retained=True)
+            need(record is not None and record['state'] in {'rolled-back', 'cancelled'},
+                 f'Expected a terminal migration record in the retained archive: {path}.')
+        if durable and record is not None and record['state'] not in PENDING:
+            core.fsync_dir(path)
+        historical = record is not None and record['state'] == 'applied' and backup_delivery(record) == 'previous-r6'
+        if record is not None and record['state'] not in {'rolled-back', 'cancelled'} and not historical:
             records[path] = record
     return records
 
 
-def check_pending():
-    records = active_records()
+def check_pending(*, durable=False):
+    records = active_records(durable=durable)
     need(len(records) <= 1, 'Multiple active migration records: refusing to select one automatically.')
     for path, record in records.items():
         need(record['state'] not in PENDING, f'Interrupted migration: run rollback {path}.')
     return records
 
 
+def check_exitrd_inventory():
+    expected = set(core.targets())
+    for directory in (core.LIB, core.MOD):
+        core.trusted_parents(directory / 'placeholder')
+        need(not directory.exists() or set(directory.iterdir()) <= expected,
+             f'Unexpected files in directory: {directory}.')
+
+
 def snapshot():
-    profile = core.host_check()
-    _, identifiers = core.normalize_common(core.trusted_bytes(core.COMMON))
-    new = desired(identifiers)
-    old = {p: core.trusted_bytes(p) for p in new}
+    check_exitrd_inventory()
+    old = {p: core.trusted_bytes(p) for p in (*DS_TARGETS.values(), *core.targets())}
+    profile, identifiers = core.check_host_sources(old)
+    # Honor an owner edit during the host queries before publishing a journal.
+    need(all(core.trusted_bytes(p) == data for p, data in old.items()),
+         'Installed sources changed during the host check.')
     exitrd = identify_exitrd(old)
     need((profile, exitrd) in PROFILE_PAIRS, 'The nine installed sources mix different reviewed versions.')
+    new = desired(identifiers)
     modes = {p: stat.S_IMODE(p.lstat().st_mode) for p in old}
     need(all(not mode & 0o7022 for mode in modes.values()), 'Unsafe source file modes.')
+    need(modes[DS_TARGETS['datashur-maint']] & 0o111, 'Installed datashur-maint is not executable.')
     return profile, exitrd, identifiers, old, new, modes, auto_state()
+
+
+def require_writable_replacement(path, staging):
+    need(core.mount_identity(path) == core.mount_identity(path.parent, directory=True),
+         f'Cannot replace a file mount point: {path}.')
+    for directory in {staging, path.parent}:
+        need(not os.statvfs(directory).f_flag & os.ST_RDONLY,
+             f'Read-write mount required: {directory} is read-only.')
+        need(os.access(directory, os.W_OK | os.X_OK, effective_ids=True),
+             f'Cannot create or rename entries in {directory}.')
+        core.require_replaceable_inode(directory)
+    need(not os.statvfs(path).f_flag & os.ST_RDONLY,
+         f'Read-write mount required: {path} is read-only.')
+    core.require_replaceable_inode(path)
+
+
+def require_exchange_support(directory):
+    # Test the operations on the source mount before closing any gate. A
+    # SIGKILL here can leave only an inert private directory outside the
+    # exact component inventory, containing up to two empty probe files.
+    with tempfile.TemporaryDirectory(prefix='.v56-r6-probe-', dir=directory) as work:
+        left, right = Path(work) / 'left', Path(work) / 'right'
+        left.touch(mode=0o600, exist_ok=False)
+        right.touch(mode=0o600, exist_ok=False)
+        try:
+            core.rename_atomic(left, right, 2)  # RENAME_EXCHANGE
+        except (OSError, core.IntegrationError) as exc:
+            raise core.IntegrationError(f'Cannot exchange files on {directory}: {exc}.') from exc
+        with right.open('rb') as probe:
+            try:
+                fcntl.fcntl(probe.fileno(), fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            except OSError as exc:
+                raise core.IntegrationError(f'Cannot obtain a read lease on {directory}: {exc}.') from exc
+
+
+def preflight_update(old, new, active, *, probe_exchange=False):
+    if old == new:
+        return
+    if active:
+        path = next(iter(active))
+        raise core.IntegrationError(f'An earlier update is still active; run rollback {path} before starting another.')
+    directories = set()
+    for path in new:
+        if path in gate_paths() or old[path] != new[path]:
+            staging = core.staging_directory(path)
+            require_writable_replacement(path, staging)
+            directories.add(staging)
+    if probe_exchange:
+        for directory in sorted(directories):
+            require_exchange_support(directory)
 
 
 def check():
     need(os.geteuid() == 0, 'Run with sudo in the intended dom0.')
-    check_pending()
+    active = check_pending()
     profile, exitrd, identifiers, old, new, modes, auto = snapshot()
+    preflight_update(old, new, active)
     return {'profile': profile, 'exitrd': exitrd, 'automatic_inclusion': auto,
             'state': 'current' if old == new else 'upgrade-available', 'files_changed': False}
 
 
-def replace_file(path, data, mode):
+class SourceChanged(core.IntegrationError):
+    """Stop the transaction without undoing a concurrent source change."""
+
+
+def exchange_slot(path, backup):
+    # The source and its root-private exchange directory share a mount. Derive
+    # the recovery location from the existing journal without changing its schema.
+    key = core.sha(os.fsencode(backup) + b'\0' + os.fsencode(path))
+    return core.staging_parent(path) / ('.v56-r6-exchange-' + key)
+
+
+def release_displaced(path, saved, mode, digest):
+    # A writer can keep the old inode open across the exchange and finish a
+    # save later. Take a read lease before checking its bytes and unlinking.
+    recovery = (f'Conflicting file retained at {saved} (live path {path}). After writers finish, '
+                'move the retained file to a safe location, preserve any separate live edit, '
+                'and reconcile the live source before retrying rollback.')
+    try:
+        fd = os.open(saved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            if core.sha(core.trusted_bytes(saved)) != digest or stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+                raise SourceChanged(recovery)
+            saved.unlink()
+        finally:
+            os.close(fd)
+    except SourceChanged:
+        raise
+    except (OSError, core.IntegrationError) as exc:
+        raise SourceChanged(f'{recovery} {exc}') from exc
+
+
+def finish_exchange(path, slot, mode):
+    require_private(slot, directory=True)
+    filesystem = core.mount_identity(slot.parent, directory=True)
+    need(core.mount_identity(slot, directory=True) == filesystem, f'Exchange directory is a mount point: {slot}.')
+    entries = list(slot.iterdir())
+    need(len(entries) <= 1, f'Unexpected contents in exchange directory: {slot}.')
+    if entries:
+        saved, = entries
+        need(core.mount_identity(saved) == filesystem, f'Exchange entry is a mount point: {saved}.')
+        if saved.name == 'preparing':
+            saved.unlink()  # No exchange can use this unpublished staging name.
+        else:
+            match = re.fullmatch(r'([1-9][0-9]*)-([0-9a-f]{64})', saved.name)
+            need(match is not None, f'Unrecognized exchange entry: {saved}.')
+            if saved.lstat().st_ino == int(match[1]):
+                saved.unlink()  # Still our staged inode; no exchange took place.
+            else:
+                # The exchange happened. Sync both names before releasing the
+                # displaced inode, including when recovering after SIGKILL.
+                need(core.mount_identity(path) == filesystem, f'Live source is on another mount: {path}.')
+                core.fsync_publication(path, slot)
+                release_displaced(path, saved, mode, match[2])
+        core.fsync_dir(slot)
+    slot.rmdir()
+    core.fsync_dir(slot.parent)
+
+
+def replace_file(path, data, mode, *, expected=None, backup=None):
     core.trusted_parents(path)
     staging = core.staging_directory(path)
+    if expected is not None:
+        slot = exchange_slot(path, backup)
+        slot.mkdir(mode=0o700)
+        core.fsync_dir(staging)
+        preparing = slot / 'preparing'
+        with preparing.open('xb') as out:
+            os.fchmod(out.fileno(), mode)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            inode = os.fstat(out.fileno()).st_ino
+        if core.trusted_bytes(path) != expected or stat.S_IMODE(path.lstat().st_mode) != mode:
+            finish_exchange(path, slot, mode)
+            raise SourceChanged(f'Later change at {path}; refusing to overwrite it.')
+        saved = slot / f'{inode}-{core.sha(expected)}'
+        preparing.rename(saved)
+        core.fsync_dir(slot)
+        core.rename_atomic(saved, path, 2)  # RENAME_EXCHANGE keeps both inodes.
+        finish_exchange(path, slot, mode)
+        return
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(prefix='.v56-r6-', dir=staging, delete=False) as out:
@@ -282,21 +489,20 @@ def write_record(path, record):
     replace_file(destination, data, 0o600)
 
 
-def load_backup(path):
-    path = backup_path(path)
+def load_backup(path, *, archived=False, retained=False):
+    path = backup_path(path, archived=archived)
     require_private(path, directory=True)
-    # A killed atomic replacement may leave its private staging file. It is
-    # never interpreted and must not prevent recovery from the durable record.
+    # Old private staging files may remain alongside the selected manifest.
     for entry in path.iterdir():
         need(entry.name == 'manifest.json' or re.fullmatch(r'\.v56-r6-[A-Za-z0-9_-]+', entry.name),
              'Unexpected backup contents.')
         require_private(entry)
-    if not (path / 'manifest.json').exists():
-        # No source write can precede a published and re-read manifest. An
-        # empty/staged directory from that earlier boundary is inert.
+    manifest = path / (RETAINED_MANIFEST if retained else 'manifest.json')
+    if not manifest.exists():
+        # Unpublished and archived-in-place directories are inert in the active scan.
         return None
-    require_private(path / 'manifest.json')
-    record = json.loads(core.trusted_bytes(path / 'manifest.json', limit=MAX_BACKUP))
+    require_private(manifest)
+    record = json.loads(core.trusted_bytes(manifest, limit=MAX_BACKUP))
     need(isinstance(record, dict) and set(record) == {'schema', 'state', 'root_uuid', 'auto', 'files'}
          and type(record['schema']) is int and record['schema'] == 1
          and isinstance(record['state'], str) and record['state'] in STATES and type(record['auto']) is bool
@@ -313,11 +519,12 @@ def load_backup(path):
         data[Path(name)] = base64.b64decode(item['old'], validate=True)
         need(len(data[Path(name)]) <= 2 * 1024 * 1024, 'Oversized backup source.')
     profile, identifiers = identify_datashur(data)
-    need((profile, identify_exitrd(data)) in PROFILE_PAIRS, 'The backup mixes different reviewed versions.')
+    pair = (profile, identify_exitrd(data))
+    need(pair in PROFILE_PAIRS, 'The backup mixes different reviewed versions.')
     need(record['root_uuid'] == identifiers['DS_ROOT_UUID'], 'Backup root identity differs.')
-    new = desired(identifiers)
-    need(all(record['files'][str(p)]['new_sha256'] == core.sha(b) for p, b in new.items()),
-         'Backup does not belong to this fixed source delivery.')
+    delivery = backup_delivery(record, identifiers)
+    need(delivery != 'previous-r6' or pair in PREVIOUS_PROFILE_PAIRS,
+         'Historical R6 backup contains an unsupported original inventory.')
     return record
 
 
@@ -325,19 +532,39 @@ def restore(path):
     # Recovery restores code only. A completed old prepare may have left its
     # RAM workspace mounted/populated; preserve it so the restored CLI can finish.
     processes_idle()
-    need(not any(other != path for other in active_records()),
+    need(not any(other != path for other in active_records(durable=True)),
          'Another migration record is active; refusing this rollback selection.')
     record = load_backup(path)
     if record is None:
+        need(not os.path.lexists(path / RETAINED_MANIFEST),
+             f'Journal already archived in place: {path / RETAINED_MANIFEST}.')
         print('BACKUP_NOT_PUBLISHED; no code restoration was authorized or performed.')
         return
     need(core.query(['findmnt', '-nro', 'UUID', '-M', '/']) == record['root_uuid'],
          'The backup belongs to a different root filesystem.')
+    if record['state'] in {'prepared', 'cancelled'}:
+        # Source writes require a durable applying record. A prepared record
+        # can therefore be cancelled without undoing later owner changes.
+        if record['state'] == 'prepared':
+            record['state'] = 'cancelled'
+            write_record(path, record)
+            print('CODE_UPDATE_CANCELLED; no source writes were authorized; current files were preserved.')
+        else:
+            core.fsync_dir(path)
+            print('CODE_ALREADY_CANCELLED; current files were preserved.')
+        return
     need(auto_state() == record['auto'], 'Automatic inclusion changed since the backup.')
     old = {Path(p): base64.b64decode(item['old'], validate=True) for p, item in record['files'].items()}
+    for target in old:
+        slot = exchange_slot(target, path)
+        if os.path.lexists(slot):
+            need(record['state'] in {'applying', 'rolling-back'}, f'Unexpected exchange directory: {slot}.')
+            core.staging_directory(target)
+            finish_exchange(target, slot, record['files'][str(target)]['mode'])
     if record['state'] == 'rolled-back':
         need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == record['files'][str(p)]['mode']
                  for p, b in old.items()), 'This rollback already finished; current sources no longer match it.')
+        core.fsync_dir(path)
         print('CODE_ALREADY_ROLLED_BACK; no sources or backup records changed.')
         return
     # Complete global preflight: never overwrite an owner's subsequent changes.
@@ -350,25 +577,33 @@ def restore(path):
              f'Later change at {p}; refusing to overwrite it.')
         need(stat.S_IMODE(p.lstat().st_mode) == item['mode'], f'Permissions changed at {p}.')
     writes = [p for p in old if p in gate_paths() or current_data[p] != old[p]]
-    try:
-        for p in writes:
-            core.staging_directory(p)
-    except core.IntegrationError as exc:
-        raise core.IntegrationError(
-            f'{exc} Rollback stopped before changing sources or the backup record. '
-            'For a backup from an older updater, recover with the saved older updater: '
-            f'sudo python3 -I /path/to/saved-older-v56-maint-r6.py rollback {path}. '
-            'Use its actual saved path and finish recovery before replacing that updater.') from exc
+    directories = set()
+    for p in writes:
+        try:
+            staging = core.staging_directory(p)
+        except core.StagingMountMismatch as exc:
+            retry = shlex.join(['sudo', 'python3', '-I', str(Path(__file__).resolve()), 'rollback', str(path)])
+            raise core.IntegrationError(
+                f'{exc} Rollback stopped before changing sources or the backup record. '
+                f'Restore the original component files at {p.parent} on the same writable mount as '
+                f'{p.parent.parent}. See README.md before removing a bind mount. '
+                'Use a saved older updater only if it supports both the backup and the mount layout.\n'
+                f'Retry: {retry}') from exc
+        require_writable_replacement(p, staging)
+        directories.add(staging)
+    for directory in sorted(directories):
+        require_exchange_support(directory)
     record['state'] = 'rolling-back'
     write_record(path, record)
     for p in gate_paths():
-        replace_file(p, GATE, record['files'][str(p)]['mode'])
+        replace_file(p, GATE, record['files'][str(p)]['mode'], expected=current_data[p], backup=path)
+        current_data[p] = GATE
     processes_idle()  # Catch an old CLI that entered before its gate; preserve RAM.
     for p in ordered(old):
         if p == gate_paths()[1]:
             sync_source_directories(old)
-        if core.trusted_bytes(p) != old[p]:
-            replace_file(p, old[p], record['files'][str(p)]['mode'])
+        if current_data[p] != old[p]:
+            replace_file(p, old[p], record['files'][str(p)]['mode'], expected=current_data[p], backup=path)
     need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == record['files'][str(p)]['mode']
              for p, b in old.items()), 'Restored sources did not verify.')
     need(auto_state() == record['auto'], 'Automatic inclusion changed during rollback.')
@@ -395,21 +630,18 @@ def sync_source_directories(data):
 def apply(path=None):
     need(os.geteuid() == 0, 'Run with sudo in the intended dom0.')
     with core.acquired_locks():
-        active = check_pending()
+        active = check_pending(durable=True)
         idle()
         profile, exitrd, identifiers, old, new, modes, auto = snapshot()
+        preflight_update(old, new, active, probe_exchange=True)
         if old == new:
             print('CODE_ALREADY_CURRENT; no sources changed.')
             return
-        need(not active, 'An earlier update is still active; use its rollback before starting another.')
-        writes = [p for p in new if p in gate_paths() or old[p] != new[p]]
-        for p in writes:
-            core.staging_directory(p)
         core.trusted_parents(BACKUP_ROOT / 'placeholder')
         if not BACKUP_ROOT.exists():
             BACKUP_ROOT.mkdir(mode=0o700)
-            core.fsync_dir(BACKUP_ROOT.parent)
         require_private(BACKUP_ROOT, directory=True)
+        core.fsync_dir(BACKUP_ROOT.parent)
         if path is None:
             stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-')
             path = Path(tempfile.mkdtemp(prefix=stamp, dir=BACKUP_ROOT))
@@ -423,29 +655,46 @@ def apply(path=None):
         write_record(path, record)
         need(load_backup(path) == record, 'The durable original-code backup did not verify.')
         print(f'CODE_BACKUP_VERIFIED: {path}', flush=True)
-        print(f'RECOVERY: sudo python3 -I ~/v56-maint-r6.py rollback {path}', flush=True)
+        command = shlex.join(['sudo', 'python3', '-I', str(Path(__file__).resolve()),
+                              'rollback', str(path)])
+        print(f'RECOVERY: {command}', flush=True)
         try:
             need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == modes[p]
                      for p,b in old.items()) and auto_state() == auto,
                  'Installed state changed while saving the backup.')
             idle()
+            for target in old:
+                slot = exchange_slot(target, path)
+                need(not os.path.lexists(slot), f'Unexpected exchange directory: {slot}.')
             record['state'] = 'applying'
             write_record(path, record)
             for p in gate_paths():
-                replace_file(p, GATE, modes[p])
+                replace_file(p, GATE, modes[p], expected=old[p], backup=path)
             idle()  # All new CLI/build entrants now meet a gate.
             for p in ordered(new):
                 if p == gate_paths()[1]:
                     sync_source_directories(new)
-                if core.trusted_bytes(p) != new[p]:
-                    replace_file(p, new[p], modes[p])
+                expected = GATE if p in gate_paths() else old[p]
+                if expected != new[p]:
+                    replace_file(p, new[p], modes[p], expected=expected, backup=path)
+            need(core.host_check() == 'reviewed-r6-hardened', 'The updated profile was not recognized.')
+            check_exitrd_inventory()
             need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == modes[p]
                      for p,b in new.items()) and auto_state() == auto, 'Final code verification failed.')
-            need(core.host_check() == 'reviewed-r6', 'The updated profile was not recognized.')
             record['state'] = 'applied'
             write_record(path, record)
-        except (Exception, KeyboardInterrupt):
-            restore(path)
+        except SourceChanged:
+            # Even exact migration output may have been restored by its owner.
+            # Leave the journal for explicit recovery rather than undo that edit.
+            raise
+        except (Exception, KeyboardInterrupt) as migration_error:
+            try:
+                restore(path)
+            except (Exception, KeyboardInterrupt):
+                reason = str(migration_error) or type(migration_error).__name__
+                print(f'Migration failed: {reason}', file=sys.stderr)
+                print('Automatic rollback failed. Retry with the recorded recovery command.', file=sys.stderr)
+                raise
             raise
         print('CODE_UPDATE_VERIFIED; automatic inclusion preserved; no image built or activated.')
 
@@ -456,14 +705,67 @@ def rollback(path):
         restore(backup_path(path))
 
 
+def archive(path):
+    """Retain a completed journal outside the manifest scan used by old tools."""
+    need(os.geteuid() == 0, 'Run with sudo in the intended dom0.')
+    with core.acquired_locks():
+        processes_idle()
+        path = backup_path(path)
+        need(not active_records(durable=True), 'Finish active migrations before archiving a backup.')
+        destination = ARCHIVE_ROOT / path.name
+        already = not os.path.lexists(path)
+        local_manifest = path / RETAINED_MANIFEST
+        retained = not already and not os.path.lexists(path / 'manifest.json') and os.path.lexists(local_manifest)
+        record = load_backup(destination if already else path, archived=already, retained=retained)
+        need(record is not None and record['state'] in {'rolled-back', 'cancelled'},
+             'Only a rolled-back or cancelled backup can be archived.')
+        need(core.query(['findmnt', '-nro', 'UUID', '-M', '/']) == record['root_uuid'],
+             'The backup belongs to a different root filesystem.')
+        # The validated terminal journal can outlive the profile it restored.
+        # Archiving only moves that journal. restore() checks the live sources.
+        if retained:
+            core.fsync_dir(path)
+            print(f'CODE_BACKUP_ALREADY_ARCHIVED: {local_manifest}; journal contents preserved.')
+            return
+        core.trusted_parents(ARCHIVE_ROOT / 'placeholder')
+        if not ARCHIVE_ROOT.exists():
+            ARCHIVE_ROOT.mkdir(mode=0o700)
+        require_private(ARCHIVE_ROOT, directory=True)
+        core.fsync_dir(ARCHIVE_ROOT.parent)
+        core.fsync_dir(destination if already else path)
+        if not already:
+            try:
+                core.rename_no_replace(path, destination)
+            except OSError as exc:
+                if exc.errno == errno.EBUSY:
+                    if core.mount_identity(path, directory=True) == core.mount_identity(path.parent, directory=True):
+                        raise
+                elif exc.errno != errno.EXDEV:
+                    raise
+                need(not os.path.lexists(destination), f'Archive destination already exists: {destination}.')
+                # Older updaters ignore private staging names when manifest.json
+                # is absent. Keep the complete validated journal on its own mount.
+                core.rename_no_replace(path / 'manifest.json', local_manifest)
+                core.fsync_dir(path)
+                print(f'CODE_BACKUP_ARCHIVED: {local_manifest}; journal contents preserved.')
+                return
+        # Also complete both directory syncs on a retry after the rename.
+        core.fsync_dir(ARCHIVE_ROOT)
+        core.fsync_dir(BACKUP_ROOT)
+        marker = 'CODE_BACKUP_ALREADY_ARCHIVED' if already else 'CODE_BACKUP_ARCHIVED'
+        print(f'{marker}: {destination}; journal contents preserved.')
+
+
 def main():
     args = sys.argv[1:]
-    if not (args in (['check'], ['apply']) or len(args) == 2 and args[0] == 'rollback'):
-        print('Usage: sudo python3 -I v56-maint-r6.py check | apply | rollback BACKUP', file=sys.stderr)
+    if not (args in (['check'], ['apply']) or len(args) == 2 and args[0] in {'rollback', 'archive'}):
+        print('Usage: sudo python3 -I v56-maint-r6.py check | apply | rollback BACKUP | archive BACKUP', file=sys.stderr)
         return 2
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     sys.dont_write_bytecode = True
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.signal(signal.SIGIO, signal.SIG_IGN)  # A lease-break notification is not a request to stop the updater.
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda _s, _f: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
@@ -471,11 +773,13 @@ def main():
             print(json.dumps(check(), sort_keys=True))
         elif args[0] == 'apply':
             apply()
-        else:
+        elif args[0] == 'rollback':
             rollback(Path(args[1]))
+        else:
+            archive(Path(args[1]))
         return 0
     except (Exception, KeyboardInterrupt) as exc:
-        print(f'LOCAL_UPDATE_STOPPED: {exc}', file=sys.stderr)
+        print(f'LOCAL_UPDATE_STOPPED: {str(exc) or type(exc).__name__}', file=sys.stderr)
         print('Do not start a build while migration is incomplete; use the recorded rollback path.', file=sys.stderr)
         return 130 if isinstance(exc, KeyboardInterrupt) else 1
 

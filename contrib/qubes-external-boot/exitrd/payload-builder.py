@@ -8,6 +8,7 @@ Reviewed upstream: dracut-ng tag 103 dracut.sh, dracut-init.sh and modules
 """
 
 import argparse
+from bisect import bisect_left
 import hashlib
 import json
 import os
@@ -15,10 +16,12 @@ import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import resource
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, replace
 
 
@@ -26,10 +29,14 @@ class BuildError(Exception):
     pass
 
 
+class UntraversablePath(BuildError):
+    """The kernel could not traverse an intermediate pathname component."""
+
+
 MODULES = {"base", "shutdown", "dm", "udev-rules"}
 REQUIRED = ("bin/sh", "shutdown", "usr/sbin/cryptsetup", "usr/sbin/dmsetup",
             "usr/bin/mount", "usr/bin/umount", "usr/bin/mountpoint",
-            "usr/bin/findmnt", "usr/bin/grep", "usr/bin/mkdir", "usr/bin/rmdir",
+            "usr/bin/findmnt", "usr/bin/grep", "usr/bin/ls", "usr/bin/rm", "usr/bin/mkdir", "usr/bin/rmdir",
             "usr/bin/mktemp", "usr/bin/readlink", "usr/bin/cpio",
             "usr/bin/sha256sum", "usr/bin/cat", "usr/bin/stat", "usr/bin/sleep",
             "usr/bin/timeout", "usr/sbin/losetup", "usr/sbin/poweroff",
@@ -54,6 +61,7 @@ CHAR_DEVICES = {"dev/null": (1, 3), "dev/kmsg": (1, 11),
                 "dev/console": (5, 1), "dev/random": (1, 8), "dev/urandom": (1, 9)}
 MAX_BYTES = 128 * 1024 * 1024
 MAX_ENTRIES = 12000
+MAX_SYMLINK_BYTES = 4095  # A 4 KiB tmpfs page also holds the terminating NUL.
 ALLOWED_RAM_ROOTS = (Path("/run/v56-exitrd-build-r3"), Path("/run/datashur-maint/tmp"))
 GENERATED_SETUID_MOUNTS = frozenset({"usr/bin/mount", "usr/bin/umount"})
 SAFE_NAME = re.compile(r"[A-Za-z0-9_+.,:@=-]+\Z")
@@ -111,10 +119,10 @@ def parse_newc(data, *, allow_generated_setuid=False):
     while True:
         if pos + 110 > len(data) or data[pos:pos + 6] != b"070701":
             raise BuildError("Expected a single uncompressed newc archive")
-        try:
-            values = [int(data[pos + 6 + i * 8:pos + 14 + i * 8], 16) for i in range(13)]
-        except ValueError as exc:
-            raise BuildError("Invalid newc header") from exc
+        fields = [data[pos + 6 + i * 8:pos + 14 + i * 8] for i in range(13)]
+        if any(not re.fullmatch(rb"[0-9A-Fa-f]{8}", field) for field in fields):
+            raise BuildError("Invalid newc header")
+        values = [int(field, 16) for field in fields]
         _, mode, uid, gid, nlink, _, size, _, _, rmaj, rmin, namesize, check = values
         if not 1 <= namesize <= 4096 or check or uid or gid:
             raise BuildError("Unexpected newc ownership, name length or checksum")
@@ -171,7 +179,14 @@ def pack_newc(entries):
     return bytes(output)
 
 
-def resolve_entry(entries, name, allow_missing=False):
+def implicit_directory(sorted_names, directory):
+    # cpio --make-directories creates each ancestor of an archived member.
+    prefix = directory + "/"
+    index = bisect_left(sorted_names, prefix)
+    return index < len(sorted_names) and sorted_names[index].startswith(prefix)
+
+
+def resolve_entry(entries, name, allow_missing=False, *, sorted_names=None):
     """Resolve links inside the archive, with no host-filesystem resolution."""
     pending, resolved, visits = name.lstrip("/").split("/"), [], 0
     while pending:
@@ -181,6 +196,14 @@ def resolve_entry(entries, name, allow_missing=False):
         if component == "..":
             if not resolved:
                 raise BuildError("Archive symlink escapes its root")
+            # Lexical normalization alone would turn missing/../bash into bash.
+            # Lookup must first reach the directory it is about to leave.
+            directory = "/".join(resolved)
+            if directory not in entries:
+                if sorted_names is None:
+                    sorted_names = sorted(entries)
+                if not implicit_directory(sorted_names, directory):
+                    raise UntraversablePath("Archive path traverses a missing directory: " + directory)
             resolved.pop()
             continue
         candidate = "/".join(resolved + [component])
@@ -189,6 +212,8 @@ def resolve_entry(entries, name, allow_missing=False):
             visits += 1
             if visits > 40:
                 raise BuildError("Archive symlink cycle")
+            if len(entry.data) > MAX_SYMLINK_BYTES:
+                raise BuildError("Archive symlink target is too long")
             try:
                 target = entry.data.decode("ascii")
             except UnicodeDecodeError as exc:
@@ -200,7 +225,7 @@ def resolve_entry(entries, name, allow_missing=False):
             pending = target.split("/") + pending
         else:
             if entry and pending and not stat.S_ISDIR(entry.mode):
-                raise BuildError("Archive path traverses a non-directory")
+                raise UntraversablePath("Archive path traverses a non-directory: " + candidate)
             resolved.append(component)
     result = "/".join(resolved)
     if result not in entries and not allow_missing:
@@ -237,9 +262,10 @@ def normalize_generated(entries):
     result["log"] = Entry("log", stat.S_IFDIR | 0o700)
     # Absolute links would escape the staging directory before chroot. Resolve
     # them in the archive's namespace, then retain only relative links.
+    sorted_names = sorted(result)
     for name, entry in list(result.items()):
         if stat.S_ISLNK(entry.mode):
-            target = resolve_entry(result, name, allow_missing=True)
+            target = resolve_entry(result, name, allow_missing=True, sorted_names=sorted_names)
             relative = posixpath.relpath(target, posixpath.dirname(name) or ".")
             result[name] = replace(entry, data=relative.encode("ascii"))
     return result
@@ -260,7 +286,9 @@ def validate_standard_systemd_config(entries):
         raise BuildError("Generated systemd.conf does not point to the included systemd-udevd ELF")
 
 
-def validate_paths(entries):
+def validate_paths(entries, *, sorted_names=None):
+    if sorted_names is None:
+        sorted_names = sorted(entries)
     validate_standard_systemd_config(entries)
     allowed_roots = {"bin", "sbin", "lib", "lib64", "usr", "etc", "var", "run", "dev", "proc", "sys", "sysroot", "root", "tmp", "oldroot", "oldsys", "log"}
     etc_files = {"etc/passwd", "etc/group", "etc/mtab", "etc/os-release", "etc/initrd-release", "etc/ld.so.cache", "etc/fstab", METADATA, CHECKSUMS, EMERGENCY_POLICY, SYSTEMD_CONFIG}
@@ -273,6 +301,12 @@ def validate_paths(entries):
             if kind != stat.S_IFDIR:
                 raise BuildError("Archive root is not a directory")
             continue
+        # cpio may create implicit directories, but cannot extract through a
+        # regular file or a symlink already present at an ancestor.
+        for parent in PurePosixPath(name).parents:
+            ancestor = entries.get(str(parent))
+            if ancestor is not None and not stat.S_ISDIR(ancestor.mode):
+                raise BuildError("Archive member has a non-directory ancestor: " + name)
         parts = name.split("/")
         if set(parts) & forbidden_parts or parts[0] == "home" or (parts[0] == "root" and len(parts) > 1):
             raise BuildError("Forbidden sensitive pathname: " + name)
@@ -302,44 +336,46 @@ def validate_paths(entries):
         if kind == stat.S_IFLNK:
             if entry.data.startswith(b"/"):
                 raise BuildError("Absolute link remains in payload")
-            target = resolve_entry(entries, name, allow_missing=True)
+            target = resolve_entry(entries, name, allow_missing=True, sorted_names=sorted_names)
             if name == "etc/mtab" and target == "proc/self/mounts":
                 continue
             if name in ("var/run", "var/lock") and target in ("run", "run/lock"):
                 continue
             if name == "var/log" and target == "run/log":
                 continue
-            if target not in entries:
+            if target not in entries and not implicit_directory(sorted_names, target):
                 raise BuildError("Dangling archive symlink: " + name)
-        # A member beneath an archive symlink can overwrite a different member
-        # during extraction; dracut's find output must already be canonical.
-        parent = str(PurePosixPath(name).parent)
-        if parent != "." and resolve_entry(entries, parent, allow_missing=True) != parent:
-            raise BuildError("Archive member is stored below a symlink: " + name)
 
 
-def elf_dependencies(data, *, shared_object=False):
+
+def elf_dependencies(data, *, shared_object=False, loader=False):
     """Read x86_64 ELF interpreter/DT_NEEDED; never execute a copied binary."""
     if not data.startswith(b"\x7fELF"):
-        if shared_object:
-            raise BuildError("ELF dependency is not an ELF shared object")
+        if loader or shared_object:
+            raise BuildError("ELF dependency must contain ELF data")
         return None, [], []
     if len(data) < 64 or data[4:6] != b"\x02\x01" or struct.unpack_from("<H", data, 18)[0] != 62:
         raise BuildError("Unsupported or malformed ELF in payload")
     if shared_object and struct.unpack_from("<H", data, 16)[0] != 3:  # ET_DYN
         raise BuildError("ELF dependency is not a shared object")
+    if loader and struct.unpack_from("<H", data, 16)[0] not in (2, 3):  # ET_EXEC or ET_DYN
+        raise BuildError("ELF interpreter is not loadable")
+    entrypoint = struct.unpack_from("<Q", data, 24)[0]
+    executable_entry = False
     phoff = struct.unpack_from("<Q", data, 32)[0]
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
     if phentsize != 56 or phnum > 128 or phoff + phnum * phentsize > len(data):
         raise BuildError("Invalid ELF program headers")
     loads, dynamic, dynamic_mapping, interp = [], None, None, None
     for i in range(phnum):
-        kind, _, offset, vaddr, _, size, memsize, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56)
+        kind, flags, offset, vaddr, _, size, memsize, _ = struct.unpack_from("<IIQQQQQQ", data, phoff + i * 56)
         if offset + size > len(data):
             raise BuildError("Truncated ELF segment")
         if kind == 1:
-            if shared_object and size > memsize:
-                raise BuildError("ELF shared object has an invalid loadable segment")
+            if (loader or shared_object) and size > memsize:
+                raise BuildError("ELF dependency has an invalid loadable segment")
+            if flags & 1 and vaddr <= entrypoint < vaddr + size:
+                executable_entry = True
             loads.append((vaddr, size, offset))
         elif kind == 2:
             if shared_object and dynamic is not None:
@@ -347,7 +383,13 @@ def elf_dependencies(data, *, shared_object=False):
             dynamic = data[offset:offset + size]
             dynamic_mapping = vaddr, size, offset
         elif kind == 3:
-            interp = data[offset:offset + size].rstrip(b"\0").decode("ascii")
+            name = data[offset:offset + size]
+            if (interp is not None or not name.startswith(b"/") or not name.endswith(b"\0")
+                    or b"\0" in name[:-1]):
+                raise BuildError("Invalid ELF interpreter path")
+            interp = name[:-1].decode("ascii")
+    if loader and not executable_entry:
+        raise BuildError("ELF interpreter lacks a file-backed executable entry point")
     if shared_object:
         if not any(size for _, size, _ in loads) or not dynamic:
             raise BuildError("ELF shared object lacks loadable or dynamic metadata")
@@ -404,31 +446,57 @@ def elf_dependencies(data, *, shared_object=False):
 
 
 def validate_payload(entries):
-    validate_paths(entries)
+    sorted_names = sorted(entries)
+    validate_paths(entries, sorted_names=sorted_names)
+    log = entries.get("log")
+    if log is None or not stat.S_ISDIR(log.mode):
+        raise BuildError("Shutdown log directory absent or invalid")
     policy = entries.get(EMERGENCY_POLICY)
     if policy is None:
         raise BuildError("Shutdown emergency policy absent")
     if not stat.S_ISREG(policy.mode) or policy.data != EMERGENCY_CONTENT:
         raise BuildError("Shutdown emergency policy must be a regular file with reviewed content")
+    # dracut 103 supplies both readers from one byte-verified multicall ELF.
+    util = entries.get("usr/bin/dracut-util")
+    if (util is None or not stat.S_ISREG(util.mode) or not util.mode & 0o111
+            or not util.data.startswith(b"\x7fELF")):
+        raise BuildError("Invalid dracut shutdown policy utility")
+    for command in ("dracut-getarg", "dracut-getargs"):
+        reader = resolve_entry(entries, "usr/bin/" + command, sorted_names=sorted_names)
+        # 99shutdown/shutdown.sh searches /usr/sbin before /usr/bin.
+        first = resolve_entry(entries, "usr/sbin/" + command, allow_missing=True, sorted_names=sorted_names)
+        if reader != util.name or (first in entries and first != util.name):
+            raise BuildError("Invalid dracut shutdown policy reader: " + command)
     for name in REQUIRED:
-        target = entries[resolve_entry(entries, name)]
+        target = entries[resolve_entry(entries, name, sorted_names=sorted_names)]
         if not stat.S_ISREG(target.mode) or not target.mode & 0o111 or not target.data:
             raise BuildError("Required executable absent: " + name)
+        # shutdown.sh searches /usr/sbin before /usr/bin for unqualified commands.
+        if name.startswith("usr/bin/"):
+            first = resolve_entry(entries, "usr/sbin/" + name.removeprefix("usr/bin/"),
+                                  allow_missing=True, sorted_names=sorted_names)
+            earlier = entries.get(first)
+            if (earlier is not None and stat.S_ISREG(earlier.mode)
+                    and earlier.mode & 0o111 and earlier.data != target.data):
+                raise BuildError("Different executable earlier in shutdown PATH: " + name)
     for name in ("lib/dracut-lib.sh", "lib/dracut-dev-lib.sh", "lib/dracut/modules.txt", "var/lib/dracut/hooks/shutdown/25-dm-shutdown.sh"):
-        target = entries[resolve_entry(entries, name)]
+        target = entries[resolve_entry(entries, name, sorted_names=sorted_names)]
         if not stat.S_ISREG(target.mode) or not target.data:
             raise BuildError("Required dracut component absent: " + name)
     modentry = entries[resolve_entry(entries, "lib/dracut/modules.txt")]
     if set(modentry.data.decode("ascii").split()) != MODULES:
         raise BuildError("Unexpected dracut module set")
+    checked_loaders = set()
     for entry in entries.values():
         if not stat.S_ISREG(entry.mode):
             continue
         interp, needed, search_paths = elf_dependencies(entry.data)
-        if interp:
-            dependency = entries[resolve_entry(entries, interp)]
-            if not stat.S_ISREG(dependency.mode):
-                raise BuildError("ELF loader is not a regular file")
+        if interp and interp not in checked_loaders:
+            dependency = entries[resolve_entry(entries, interp, sorted_names=sorted_names)]
+            if not stat.S_ISREG(dependency.mode) or not dependency.mode & 0o111:
+                raise BuildError("ELF loader is not an executable regular file")
+            elf_dependencies(dependency.data, loader=True)
+            checked_loaders.add(interp)
         for soname in needed:
             library_paths = []
             for path in search_paths:
@@ -440,7 +508,11 @@ def validate_payload(entries):
             library_paths.extend(("/usr/lib64", "/lib64", "/usr/lib", "/lib"))
             found = False
             for directory in library_paths:
-                candidate = resolve_entry(entries, directory + "/" + soname, allow_missing=True)
+                try:
+                    candidate = resolve_entry(entries, directory + "/" + soname, allow_missing=True,
+                                              sorted_names=sorted_names)
+                except UntraversablePath:
+                    continue  # The loader can still use a later search directory.
                 if candidate in entries and stat.S_ISREG(entries[candidate].mode):
                     library = entries[candidate]
                     # Reuse the same architecture/header checks even when the
@@ -449,10 +521,19 @@ def validate_payload(entries):
                     found = True
                     break
             if not found:
-                raise BuildError("ELF dependency missing from standard paths: " + soname)
+                raise BuildError(f"Unresolved ELF dependency {soname} in {entry.name}. "
+                                 "Checked embedded search paths and standard library directories; "
+                                 "ld.so.cache-only resolution is unsupported.")
 
 
-def verify_installed_bytes(entries, source_hashes):
+def installed_elf_digest(path):
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode):
+        raise BuildError("Untrusted copied executable source")
+    return digest(path.read_bytes())
+
+
+def verify_installed_bytes(entries, source_hashes, provider_paths=()):
     """Ensure standard shutdown scripts and copied ELF bytes were not patched."""
     scripts = {
         "shutdown": "/usr/lib/dracut/modules.d/99shutdown/shutdown.sh",
@@ -464,20 +545,40 @@ def verify_installed_bytes(entries, source_hashes):
         entry = entries[resolve_entry(entries, destination)]
         if digest(entry.data) != source_hashes[source]:
             raise BuildError("Standard shutdown component differs from installed source")
+    for lookup, source in provider_paths:
+        entry = entries[resolve_entry(entries, lookup)]
+        if not stat.S_ISREG(entry.mode) or digest(entry.data) != source_hashes[source]:
+            raise BuildError("Payload OpenSSL provider differs from installed source")
     copied = {}
+    interpreters = set()
     for entry in entries.values():
         if not stat.S_ISREG(entry.mode) or not entry.data.startswith(b"\x7fELF"):
             continue
         source = Path("/" + entry.name)
         if entry.name == "usr/bin/dracut-util":
             source = Path("/usr/lib/dracut/dracut-util")
-        info = source.stat()
-        if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode):
-            raise BuildError("Untrusted copied executable source")
-        expected = digest(source.read_bytes())
+        expected = installed_elf_digest(source)
         if digest(entry.data) != expected:
             raise BuildError("Copied executable differs from installed source: " + entry.name)
         copied[str(source)] = expected
+        # Only consult host interpreter paths named by byte-verified host ELFs.
+        interp, _, _ = elf_dependencies(entry.data)
+        if interp:
+            interpreters.add(interp)
+    # A required name may be a symlink to a different, genuine host binary.
+    for name in REQUIRED:
+        source = "/" + name
+        if name == "shutdown" or source in copied:
+            continue  # Script or regular ELF already checked at this exact name.
+        target = entries[resolve_entry(entries, name)]
+        if name == "bin/sh" and target.name in ("bin/bash", "usr/bin/bash"):
+            source = "/" + target.name  # dracut 103's base module can create sh -> bash.
+        if not target.data.startswith(b"\x7fELF") or digest(target.data) != installed_elf_digest(Path(source)):
+            raise BuildError("Required command differs from installed source: " + name)
+    for interp in interpreters:
+        target = entries[resolve_entry(entries, interp)]
+        if digest(target.data) != installed_elf_digest(Path(interp)):
+            raise BuildError("ELF interpreter differs from installed loader: " + interp)
     return copied
 
 
@@ -485,12 +586,75 @@ def clean_env(work):
     return {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C", "HOME": "/", "TMPDIR": str(work)}
 
 
+def run_waitable(argv, **kwargs):
+    # With SIGCHLD ignored the kernel can discard the exit status before waitpid.
+    previous = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    try:
+        return subprocess.run(argv, **kwargs)
+    finally:
+        signal.signal(signal.SIGCHLD, previous)
+
+
 def command(argv, env, timeout=30):
-    result = subprocess.run(argv, env=env, cwd="/", stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+    result = run_waitable(argv, env=env, cwd="/", stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
     if result.returncode:
         raise BuildError("Required command failed: " + argv[0])
     return result.stdout.decode("utf-8", errors="strict").strip()
+
+
+def run_dracut(argv, env, *, supervised=False, timeout=300):
+    """Run the nested build. Its detailed diagnostics are in dracut.log."""
+    streams = dict(env=env, cwd="/", stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if supervised:
+        # Keep the workers in the trial controller's group for cleanup.
+        run_waitable(argv, **streams, timeout=timeout, check=True)
+        return
+
+    # Direct dracut owns its group. Record cancellation until the child is reaped.
+    interrupted = None
+    def cancel(signum, frame):
+        nonlocal interrupted
+        interrupted = signum
+
+    previous = {}
+    try:
+        # Keep the group leader waitable, including with an inherited SIG_IGN.
+        previous[signal.SIGCHLD] = signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, cancel)
+        proc = subprocess.Popen(argv, **streams, start_new_session=True)
+        try:
+            deadline = time.monotonic() + timeout
+            while interrupted is None:
+                status = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                if status is not None:
+                    if status.si_code != os.CLD_EXITED or status.si_status != 0:
+                        raise BuildError("Nested dracut failed")
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                time.sleep(min(.05, remaining))
+        finally:
+            # Even a failed or exited shell can leave an archive worker alive.
+            # WNOWAIT reserves its PID through our final signal to the group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                proc.wait(timeout=5)
+    finally:
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, previous)
+        try:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    if interrupted is not None:
+        raise BuildError("Nested dracut interrupted by " + signal.Signals(interrupted).name)
 
 
 def check_workdir(work, mountinfo=None):
@@ -502,25 +666,39 @@ def check_workdir(work, mountinfo=None):
             raise BuildError("Work directory ancestry must be root-owned and non-writable by others")
     rows = (Path("/proc/self/mountinfo").read_text() if mountinfo is None else mountinfo).splitlines()
     best = None
+    seen = set()
     for row in rows:
         before, after = row.split(" - ", 1)
         left, right = before.split(), after.split()
         point = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), left[4]))
         if point == work or point in work.parents:
+            if point in seen:
+                raise BuildError("Stacked mounts on work directory ancestry")
+            seen.add(point)
             if best is None or len(str(point)) > len(str(best[0])):
-                best = point, right[0], set(left[5].split(",")) | set(right[2].split(","))
-    if best is None or best[1] != "tmpfs" or "noswap" not in best[2] or "rw" not in best[2]:
+                best = point, right[0], set(left[5].split(",")), set(right[2].split(","))
+    if (best is None or best[1] != "tmpfs" or "rw" not in best[2]
+            or not {"rw", "noswap"} <= best[3]):
         raise BuildError("Work directory is not on writable tmpfs with noswap")
 
 
-def dracut_argv(work, raw, kernel, providers):
+def openssl_provider_paths():
+    # OpenSSL loads by the lookup name; the manifest records the source bytes.
+    return {str(path): str(path.resolve(strict=True))
+            for base in (Path("/usr/lib64"), Path("/lib64"))
+            for sub in ("", "tls/", "x86_64/", "tls/x86_64/")
+            for name in ("legacy.so", "fips.so")
+            if (path := base / sub / "ossl-modules" / name).is_file()}
+
+
+def dracut_argv(work, raw, kernel, provider_paths):
     return ["/usr/bin/dracut", "--conf", "/dev/null", "--confdir", str(work / "conf"),
             "--modules", "base shutdown dm", "--no-hostonly", "--no-hostonly-cmdline",
             "--no-hostonly-default-device", "--no-kernel", "--no-early-microcode",
             "--nomdadmconf", "--nolvmconf", "--nofscks", "--no-uefi", "--no-compress",
             "--nostrip", "--nohardlink", "--noprefix", "--tmpdir", str(work / "tmp"),
             "--logfile", str(work / "dracut.log"), "--install",
-            EXTRA_TOOLS + " " + " ".join(providers), str(raw), kernel]
+            EXTRA_TOOLS + " " + " ".join(provider_paths), str(raw), kernel]
 
 
 def build(args):
@@ -530,7 +708,7 @@ def build(args):
     os.umask(0o077)
     work, output, manifest = map(Path, (args.work, args.output, args.manifest))
     check_workdir(work)
-    if not re.fullmatch(r"[A-Za-z0-9_.+-]+", args.kernel):
+    if args.kernel.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.+-]+", args.kernel):
         raise BuildError("Invalid kernel version")
     for destination in (output, manifest):
         if destination.parent != work or not SAFE_NAME.fullmatch(destination.name) or destination.exists() or destination.is_symlink():
@@ -556,14 +734,12 @@ def build(args):
         if not SAFE_NAME.fullmatch(name):
             raise BuildError("Unsupported vendor configuration filename")
         (stage / "conf" / name).write_bytes(b"")
-    providers = sorted({str(p.resolve()) for base in (Path("/usr/lib64"), Path("/lib64"))
-                        for sub in ("", "tls/", "x86_64/", "tls/x86_64/")
-                        for name in ("legacy.so", "fips.so")
-                        if (p := base / sub / "ossl-modules" / name).is_file()})
-    if not any(Path(p).name == "legacy.so" for p in providers):
+    provider_paths = openssl_provider_paths()
+    provider_sources = sorted(set(provider_paths.values()))
+    if not any(Path(p).name == "legacy.so" for p in provider_paths):
         raise BuildError("OpenSSL legacy provider not found in reviewed library paths")
     source_hashes = {}
-    for source in (*SOURCE_FILES, *providers):
+    for source in (*SOURCE_FILES, *provider_sources):
         path = Path(source)
         info = path.stat()
         if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode):
@@ -571,11 +747,13 @@ def build(args):
         source_hashes[source] = digest(path.read_bytes())
     packages = command(["/usr/bin/rpm", "-q", "dracut", "systemd", "cryptsetup", "openssl-libs", "device-mapper"], env).splitlines()
     raw = stage / "raw.cpio"
-    argv = dracut_argv(stage, raw, args.kernel, providers)
+    argv = dracut_argv(stage, raw, args.kernel, sorted(provider_paths))
     # No inherited initdir/dracut variables: the outer image may contain secrets.
-    command(argv, clean_env(stage / "tmp"), timeout=300)
+    run_dracut(argv, clean_env(stage / "tmp"), supervised=args.supervised)
     if vendor_names != sorted(p.name for p in vendor.glob("*.conf")):
         raise BuildError("Vendor configuration set changed during construction")
+    if openssl_provider_paths() != provider_paths:
+        raise BuildError("OpenSSL provider paths changed during construction")
     for source, expected in source_hashes.items():
         if digest(Path(source).read_bytes()) != expected:
             raise BuildError("Source changed during construction")
@@ -588,14 +766,14 @@ def build(args):
     ]
     entries = normalize_generated(generated)
     validate_payload(entries)
-    copied_hashes = verify_installed_bytes(entries, source_hashes)
+    copied_hashes = verify_installed_bytes(entries, source_hashes, provider_paths.items())
     metadata = {"schema": 1, "purpose": "standard-dracut-shutdown-tools-only",
                 "kernel": args.kernel, "dracut": version, "packages": packages,
                 "modules": sorted(MODULES), "source_sha256": source_hashes,
                 "copied_elf_sha256": copied_hashes,
                 "normalized_permissions": normalized_permissions,
                 "standard_systemd_conf_sha256": digest(entries[SYSTEMD_CONFIG].data) if SYSTEMD_CONFIG in entries else None,
-                "providers": providers, "selinux": "Disabled",
+                "providers": provider_sources, "selinux": "Disabled",
                 "proof_limit": "Build and static verification only; no shutdown or memory-wipe proof"}
     entries["etc/v56-exitrd"] = Entry("etc/v56-exitrd", stat.S_IFDIR | 0o700)
     entries[METADATA] = Entry(METADATA, stat.S_IFREG | 0o600, (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode())
@@ -623,6 +801,8 @@ def main():
     build_parser = sub.add_parser("build")
     for option in ("work", "output", "manifest", "kernel"):
         build_parser.add_argument("--" + option, required=True)
+    build_parser.add_argument("--supervised", action="store_true",
+                              help="keep nested dracut in the controlled trial process group")
     args = parser.parse_args()
     try:
         build(args)

@@ -57,12 +57,33 @@ recovery if loading the drivers fails.
 It does enable USB storage probing and filesystem parsing during Heads boot,
 so leave it disabled if `/boot` does not need USB storage.
 
-The existing loader waits up to eight seconds for USB storage only when loading
-the storage module for the first time. It does not wait for a particular
-configured partition. If the drive is missing, still locked, or appears late,
-connect and unlock it, then retry **Change the /boot device**. Disabling this
-setting stops automatic loading on later scans; it does not unload drivers
-already loaded in this session. Reboot to return to the initial driver state.
+With this option enabled, initial boot-device discovery in the normal and
+Basic GUIs gives the configured partition up to eight one-second waits.
+This includes time spent waiting for its device node, capacity or read-only
+mount to become ready, even if an internal boot disk is already available.
+A valid configured partition is used immediately. If it has no boot tree,
+Heads scans other disks immediately and can use the remaining polls for USB
+partitions that appear later. If loading the optional USB drivers fails,
+the GUIs report the failure and scan the available disks without waiting for
+keyboard input or polling USB.
+Later, **Show OS boot menu** in either GUI tries the selected
+partition immediately. The generic console script waits for its configured
+device before mounting it and enters recovery if the mount fails.
+
+When you start an OEM reset with USB storage enabled and a `/boot` device
+configured, Heads checks that partition for existing trust metadata before
+proceeding. If the partition cannot be read or a different device is mounted
+on `/boot`, the reset stops. If the configured partition is readable but has
+no boot tree, Heads skips boot configuration and signing. When signing is
+enabled, the reset uses only the configured partition and keeps its directory
+open while it writes the boot hashes and signature. If signing or signature
+verification aborts, Heads attempts to restore that same mount to read-only.
+
+With no configured device, or when opening **Change the /boot device**, the
+loader waits for any USB storage only when it first loads the storage module.
+If the drive is missing, still locked, or appears late, connect and unlock it,
+then retry device selection. Disabling this setting stops automatic loading on
+later scans. Reboot to unload drivers already active in this session.
 
 Module loads are measured into PCR 5, and a saved configuration change affects
 PCR 7. Existing TPM secrets may need resealing after a firmware or configuration
