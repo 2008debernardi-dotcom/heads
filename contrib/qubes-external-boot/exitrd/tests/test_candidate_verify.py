@@ -703,6 +703,36 @@ class PayloadVerificationTests(unittest.TestCase):
 
 
 class CandidateBoundaryTests(unittest.TestCase):
+    def test_opened_source_must_match_the_authorized_symlink_target_before_read(self):
+        class NoRead(io.FileIO):
+            def read(self, size=-1):
+                raise AssertionError('read an unapproved descriptor')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'source'
+            target.write_bytes(b'installed bytes')
+            alias = target.with_name('alias')
+            alias.symlink_to(target.name)
+            path_stat = Path.stat
+
+            def installed(path, *, follow_symlinks=True):
+                actual = path_stat(path, follow_symlinks=follow_symlinks)
+                fields = {k: getattr(actual, k) for k in dir(actual) if k.startswith('st_')}
+                fields.update(st_uid=0, st_mode=actual.st_mode & ~0o022)
+                return SimpleNamespace(**fields)
+
+            approved = installed(target)
+            with patch.object(Path, 'stat', installed), patch.object(os, 'fstat', return_value=approved):
+                self.assertEqual(v.trusted_file(alias), b'installed bytes')
+                with self.assertRaisesRegex(v.VerifyError, 'Symlink'):
+                    v.trusted_file(alias, no_symlink=True)
+                for change in ({'st_ino': approved.st_ino + 1}, {'st_uid': 123},
+                               {'st_mode': approved.st_mode | 0o020}):
+                    opened = SimpleNamespace(**(vars(approved) | change))
+                    with self.subTest(change=change), patch.object(os, 'fstat', return_value=opened), \
+                            patch.object(os, 'fdopen', NoRead), self.assertRaises(v.VerifyError):
+                        v.trusted_file(alias)
+
     def test_fifo_source_cannot_block_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
             fifo = Path(tmp) / 'hook'

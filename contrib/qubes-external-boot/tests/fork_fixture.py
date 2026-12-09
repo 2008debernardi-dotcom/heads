@@ -238,24 +238,30 @@ class SubreaperTestCase(unittest.TestCase):
         children = Path('/proc/self/task') / str(os.getpid()) / 'children'
         return {int(pid) for pid in children.read_text().split()}
 
-    def cleanup_child(self, pid, deadline=None):
-        deadline = time.monotonic() + 5 if deadline is None else deadline
+    @staticmethod
+    def _stop_live_child(pid, *, already_signalled=False):
         try:
             if os.waitpid(pid, os.WNOHANG)[0]:
-                return
+                return False
         except ChildProcessError:
-            return
+            return False
         # A live child of this single-threaded guardian retains its PID.
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if _wait(pid, max(0, deadline - time.monotonic())) is None:
+        if not already_signalled:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        return True
+
+    def cleanup_child(self, pid, deadline=None):
+        deadline = time.monotonic() + 5 if deadline is None else deadline
+        if self._stop_live_child(pid) and _wait(pid, max(0, deadline - time.monotonic())) is None:
             self.fail('inert child did not exit within the cleanup deadline')
 
     def cleanup_descendants(self, preserve=frozenset()):
         self.assertTrue(self._in_subreaper, 'descendant cleanup requires a dedicated test process')
         deadline = time.monotonic() + 5
+        stopping = set()
         while True:
             # Final teardown is complete only at ECHILD. Reparenting after a
             # killed child can expose another generation on the next pass.
@@ -268,8 +274,12 @@ class SubreaperTestCase(unittest.TestCase):
                 return
             if time.monotonic() >= deadline:
                 self.fail('inert descendants exceeded the cleanup deadline')
-            for pid in children:
-                self.cleanup_child(pid, deadline)
+            # An unresponsive child must not delay signalling its siblings or
+            # newly adopted grandchildren. Reap only with WNOHANG on each pass.
+            stopping = {pid for pid in children
+                        if self._stop_live_child(pid, already_signalled=pid in stopping)}
+            if stopping:
+                time.sleep(.01)
 
 
 def _run_subreaper_case(module_name, class_name, method_name):

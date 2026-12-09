@@ -89,6 +89,34 @@ class QueryCleanupTests(SubreaperTestCase):
                 'os.write(2, b"y" * 131072); os.write(1, b"  ")')
         self.assertEqual(M.query([sys.executable, '-c', code], timeout=5), 'x' * 131072)
 
+    def test_descendant_cleanup_signals_siblings_before_waiting_for_one(self):
+        children = [subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'])
+                    for _ in range(2)]
+        pids = {child.pid for child in children}
+        sent = set()
+        real_kill = os.kill
+        def delay_until_both_signalled(pid, signum):
+            self.assertIn(pid, pids)
+            self.assertEqual(signum, signal.SIGKILL)
+            if pid in sent:
+                return
+            sent.add(pid)
+            if sent == pids:
+                for child in children:
+                    real_kill(child.pid, signal.SIGKILL)
+        try:
+            with mock.patch.object(os, 'kill', side_effect=delay_until_both_signalled):
+                self.cleanup_descendants()
+            self.assertEqual(sent, pids)
+            for child in children:
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=5)
+
     def test_nonzero_exit_remains_check_failure_without_group_signals(self):
         with mock.patch.object(M.os, 'killpg', wraps=os.killpg) as killpg:
             with self.assertRaises(M.IntegrationError) as raised:
@@ -376,7 +404,7 @@ class QueryCleanupTests(SubreaperTestCase):
     def test_repeated_handled_signals_allow_separate_session_cleanup(self):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=signum):
-                self.check_repeated_signal(signum)
+                self.check_signal_during_cleanup(signum)
 
     def test_cleanup_signal_deadline_starts_after_delayed_child_readiness(self):
         # Advancing past a whole grace period during capture must still leave
@@ -393,7 +421,7 @@ class QueryCleanupTests(SubreaperTestCase):
         clock.monotonic.side_effect = lambda: now() + offset
         with mock.patch.object(M, 'time', clock), \
                 mock.patch.object(self, 'wait_for', side_effect=wait_and_advance):
-            budgets = self.check_repeated_signal(signal.SIGTERM)
+            budgets = self.check_signal_during_cleanup(signal.SIGTERM, timeout_first=True)
         self.assertEqual(offset, 60)
         self.assertEqual(len(budgets), 1)
         self.assertGreater(budgets[0], 0, 'capture delay consumed the cleanup grace')
@@ -530,15 +558,16 @@ class QueryCleanupTests(SubreaperTestCase):
             release.touch()
             self.cleanup_fixture(processes, existing_children)
 
-    def check_repeated_signal(self, signum, *, startup_delay=0):
-        marker, cleanup, release, verifier = self.slow_verifier(str(signum), startup_delay)
-        delivered, cleanup_budgets = [], []
+    def check_signal_during_cleanup(self, signum, *, timeout_first=False):
+        marker, cleanup, release, verifier = self.slow_verifier(str(signum))
+        handled, cleanup_causes, cleanup_budgets = [], [], []
         readiness_confirmed = False
         existing_children = self.direct_children()
         real_popen, real_output = subprocess.Popen, M.query_output
         def read_output(process, timeout, **kwargs):
             nonlocal readiness_confirmed
             if kwargs.get('stop_at_exit'):
+                cleanup_causes.append(type(sys.exc_info()[1]))
                 cleanup_budgets.append(kwargs['deadline'] - M.time.monotonic())
                 try:
                     if readiness_confirmed:
@@ -547,15 +576,17 @@ class QueryCleanupTests(SubreaperTestCase):
                         self.assertIsNone(os.waitid(os.P_PID, process.pid,
                                                     os.WEXITED | os.WNOHANG | os.WNOWAIT))
                         os.kill(os.getpid(), signum)
-                        delivered.append(signum)
                 finally:
                     release.touch()
             else:
                 self.wait_for(lambda: marker.exists() and marker.read_text(),
                               'inert child never became ready')
                 readiness_confirmed = True
+                if not timeout_first:
+                    os.kill(os.getpid(), signum)
             return real_output(process, timeout, **kwargs)
         def interrupted(sig, frame):
+            handled.append(sig)
             raise KeyboardInterrupt
         previous = signal.signal(signum, interrupted)
         processes = []
@@ -568,7 +599,8 @@ class QueryCleanupTests(SubreaperTestCase):
                     mock.patch.object(M, 'query_output', side_effect=read_output):
                 with self.assertRaises(KeyboardInterrupt):
                     M.query([sys.executable, str(verifier)], timeout=.1)
-            self.assertEqual(delivered, [signum])
+            self.assertEqual(cleanup_causes, [subprocess.TimeoutExpired if timeout_first else KeyboardInterrupt])
+            self.assertEqual(handled, [signum] if timeout_first else [signum, signum])
             self.assertEqual(cleanup.read_text(), 'released', 'verifier did not observe the release')
             self.assertIs(signal.getsignal(signum), interrupted)
             child = int(marker.read_text())
@@ -607,7 +639,7 @@ class QueryCleanupTests(SubreaperTestCase):
                     mock.patch.object(self, 'slow_verifier', side_effect=no_marker), \
                     mock.patch.object(self, 'wait_for', side_effect=failed_readiness):
                 with self.assertRaisesRegex(AssertionError, 'inert readiness failure'):
-                    self.check_repeated_signal(signal.SIGTERM)
+                    self.check_signal_during_cleanup(signal.SIGTERM)
             self.assertTrue(adopted)
             self.assertFalse((self.root / ('child-' + str(signal.SIGTERM))).exists())
             for pid in adopted:

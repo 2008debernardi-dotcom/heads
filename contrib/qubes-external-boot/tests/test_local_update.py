@@ -111,6 +111,9 @@ class LocalUpdateTests(unittest.TestCase):
                 self.stack.enter_context(mock.patch.object(M, 'DATASHUR_FILES', sources))
             if tag == 'previous':
                 self.stack.enter_context(mock.patch.object(M, 'PREVIOUS_COMMON', sources['common.sh'], create=True))
+        self.versions['published-r36'] = self.versions['reviewed-r6-hardened'] | {
+            ds['datashur-maint']: b'# published R36 maintenance CLI\n',
+        }
         profiles = []
         for name, files in self.versions.items():
             norm, _ = M.core.normalize_common(files[ds['common.sh']])
@@ -591,6 +594,34 @@ class LocalUpdateTests(unittest.TestCase):
         M.rollback(self.backup)
         self.assertEqual(self.snapshot(), original)
 
+    def test_published_r36_upgrade_preserves_its_backup_and_rolls_back_in_order(self):
+        original = self.snapshot()
+        published = {**self.exitrd, 'candidate-verify.py': '# published R36 verifier\n'}
+        hashes = {name: digest(source.encode()) for name, source in published.items()}
+        old_sources = M.DATASHUR_FILES | {
+            'datashur-maint': self.versions['published-r36'][self.ds['datashur-maint']].decode(),
+        }
+        old_profiles = [dict(p, name='reviewed-r6-hardened') if p['name'] == 'published-r36' else p
+                        for p in M.core.BASELINE_PROFILES if p['name'] != 'reviewed-r6-hardened']
+        with mock.patch.object(M.core, 'FILES', published), \
+                mock.patch.object(M, 'DATASHUR_FILES', old_sources), \
+                mock.patch.object(M.core, 'BASELINE_PROFILES', old_profiles):
+            M.apply(self.backup)
+        installed = self.snapshot()
+        receipt = (self.backup / 'manifest.json').read_bytes()
+        newer = M.BACKUP_ROOT / 'verifier-update'
+        with mock.patch.object(M, 'R36_EXITRD_HASHES', hashes):
+            self.assertEqual(M.check()['state'], 'upgrade-available')
+            M.apply(newer)
+            self.assertEqual(M.check()['state'], 'current')
+            self.assertEqual((self.backup / 'manifest.json').read_bytes(), receipt)
+            with self.assertRaisesRegex(M.core.IntegrationError, 'Another migration record'):
+                M.rollback(self.backup)
+            M.rollback(newer)
+            self.assertEqual(self.snapshot(), installed)
+            M.rollback(self.backup)
+            self.assertEqual(self.snapshot(), original)
+
     def test_historical_r6_pending_record_is_not_excluded(self):
         original = self.historical_r6_backup()
         record = json.loads((self.backup / 'manifest.json').read_bytes())
@@ -903,6 +934,161 @@ class LocalUpdateTests(unittest.TestCase):
                 M.apply(self.backup)
         self.assertEqual(before, self.snapshot())
         self.assertEqual(json.loads((self.backup / 'manifest.json').read_bytes())['state'], 'rolled-back')
+
+    def assert_owner_publication_survives_apply_failure(self, *, exchanged):
+        before = self.snapshot()
+        target = self.ds['common.sh']
+        replacement = self.root / 'owner-publication'
+        replacement.write_bytes(M.desired(UUIDS)[target])
+        replacement.chmod(before[target][1])
+        owner_inode = replacement.stat().st_ino
+        real_exchange = M.core.rename_atomic
+
+        def fail_publication(staged, destination, flags):
+            if destination == target and replacement.exists():
+                if exchanged:
+                    real_exchange(staged, destination, flags)
+                replacement.replace(target)
+                raise OSError('inert publication failure')
+            return real_exchange(staged, destination, flags)
+
+        with mock.patch.object(M.core, 'rename_atomic', side_effect=fail_publication):
+            with self.assertRaises((OSError, M.core.IntegrationError)):
+                M.apply(self.backup)
+        self.assertEqual((target.stat().st_ino, target.read_bytes()), (owner_inode, M.desired(UUIDS)[target]))
+        self.assertEqual(M.load_backup(self.backup)['state'], 'applying')
+        self.assertTrue(all(gate.read_bytes() == M.GATE for gate in M.gate_paths()))
+        target.replace(replacement)
+        target.write_bytes(before[target][0])
+        target.chmod(before[target][1])
+        M.rollback(self.backup)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(replacement.stat().st_ino, owner_inode)
+
+    def test_auto_rollback_refuses_owner_publication_before_exchange(self):
+        self.assert_owner_publication_survives_apply_failure(exchanged=False)
+
+    def test_auto_rollback_refuses_owner_replacement_after_exchange(self):
+        self.assert_owner_publication_survives_apply_failure(exchanged=True)
+
+    def test_auto_rollback_preserves_unvisited_target_after_other_dependency_fails(self):
+        target = M.core.LIB / 'payload-builder.py'
+        old = self.snapshot()
+        new = M.desired(UUIDS)[target]
+        inode = target.stat().st_ino
+        real = M.replace_file
+
+        def fail_other(path, data, mode, **kwargs):
+            if path == self.ds['common.sh']:
+                target.write_bytes(new)
+                raise OSError('another dependency could not be staged')
+            return real(path, data, mode, **kwargs)
+
+        with mock.patch.object(M, 'replace_file', side_effect=fail_other):
+            with self.assertRaises((OSError, M.core.IntegrationError)):
+                M.apply(self.backup)
+        self.assertEqual((target.stat().st_ino, target.read_bytes()), (inode, new))
+        self.assertEqual(M.load_backup(self.backup)['state'], 'applying')
+        self.assertTrue(all(gate.read_bytes() == M.GATE for gate in M.gate_paths()))
+        target.write_bytes(old[target][0])
+        M.rollback(self.backup)
+        self.assertEqual(self.snapshot(), old)
+
+    def test_auto_rollback_keeps_gates_closed_on_unvisited_dependency_change_during_recovery(self):
+        target = M.core.LIB / 'payload-builder.py'
+        old = self.snapshot()
+        new = M.desired(UUIDS)[target]
+        replace, write_record = M.replace_file, M.write_record
+
+        def fail_update(path, data, mode, **kwargs):
+            if path == self.ds['common.sh']:
+                raise OSError('dependency staging failed')
+            return replace(path, data, mode, **kwargs)
+
+        def edit_after_preflight(backup, record):
+            write_record(backup, record)
+            if record['state'] == 'rolling-back':
+                target.write_bytes(new)
+
+        with mock.patch.object(M, 'replace_file', side_effect=fail_update), \
+                mock.patch.object(M, 'write_record', side_effect=edit_after_preflight):
+            with self.assertRaises(M.core.IntegrationError):
+                M.apply(self.backup)
+        self.assertEqual(target.read_bytes(), new)
+        self.assertEqual(M.load_backup(self.backup)['state'], 'rolling-back')
+        self.assertTrue(all(gate.read_bytes() == M.GATE for gate in M.gate_paths()))
+        target.write_bytes(old[target][0])
+        M.rollback(self.backup)
+        self.assertEqual(self.snapshot(), old)
+
+    def test_auto_rollback_keeps_identical_owner_inode_displaced_after_precheck(self):
+        before = self.snapshot()
+        target = self.ds['common.sh']
+        data = M.desired(UUIDS)[target]
+        other = self.root / 'saved-owner-copy'
+        other.write_bytes(data)
+        other.chmod(before[target][1])
+        owner_inode = other.stat().st_ino
+        exchange = M.core.rename_atomic
+
+        def edit_during_rollback(staged, destination, flags):
+            if destination == target and staged.read_bytes() == before[target][0]:
+                other.replace(target)
+            exchange(staged, destination, flags)
+
+        with mock.patch.object(M.core, 'host_check', side_effect=OSError('late host check failed')), \
+                mock.patch.object(M.core, 'rename_atomic', side_effect=edit_during_rollback):
+            with self.assertRaises((OSError, M.core.IntegrationError)):
+                M.apply(self.backup)
+        slot = M.exchange_slot(target, self.backup)
+        self.assertTrue(slot.exists(), 'the displaced owner file must survive automatic rollback')
+        retained, = slot.iterdir()
+        self.assertEqual((retained.stat().st_ino, retained.read_bytes()), (owner_inode, data))
+        self.assertEqual(M.load_backup(self.backup)['state'], 'rolling-back')
+        self.assertTrue(all(gate.read_bytes() == M.GATE for gate in M.gate_paths()))
+        with self.assertRaisesRegex(M.core.IntegrationError, 'Conflicting file retained'):
+            M.rollback(self.backup)
+        retained.rename(other)
+        M.rollback(self.backup)
+        self.assertEqual(other.stat().st_ino, owner_inode)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_auto_rollback_recovers_exchange_completed_before_error(self):
+        before = self.snapshot()
+        target = self.ds['common.sh']
+        exchange = M.core.rename_atomic
+        events = []
+
+        def interrupt_after_exchange(staged, destination, flags):
+            exchange(staged, destination, flags)
+            if destination == target and not events:
+                events.append(destination.read_bytes())
+                raise KeyboardInterrupt
+
+        with mock.patch.object(M.core, 'rename_atomic', side_effect=interrupt_after_exchange):
+            with self.assertRaises(KeyboardInterrupt):
+                M.apply(self.backup)
+        self.assertEqual(events, [M.desired(UUIDS)[target]])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(M.load_backup(self.backup)['state'], 'rolled-back')
+
+    def test_auto_rollback_leaves_unpublished_gates_on_their_original_inodes(self):
+        before = self.snapshot()
+        gates = M.gate_paths()
+        unchanged = {path: path.stat().st_ino for path in gates[1:]}
+        real = M.replace_file
+
+        def fail_second_gate(path, data, mode, **kwargs):
+            if path == gates[1] and data == M.GATE:
+                raise OSError('second gate could not be staged')
+            return real(path, data, mode, **kwargs)
+
+        with mock.patch.object(M, 'replace_file', side_effect=fail_second_gate):
+            with self.assertRaisesRegex(OSError, 'second gate'):
+                M.apply(self.backup)
+        self.assertEqual(unchanged, {path: path.stat().st_ino for path in unchanged})
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(M.load_backup(self.backup)['state'], 'rolled-back')
 
     def test_killed_apply_leaves_gates_and_explicit_rollback_recovers(self):
         before = self.snapshot()
@@ -1367,6 +1553,20 @@ class LocalUpdateTests(unittest.TestCase):
             M.rollback(self.backup)
         self.assertEqual(before, self.snapshot())
         self.assertEqual(json.loads((self.backup / 'manifest.json').read_bytes())['state'], 'rolled-back')
+
+    def test_slotless_rollback_retry_syncs_restored_library_before_reopening_gates(self):
+        original = self.snapshot()
+        M.apply(self.backup)
+        record = M.load_backup(self.backup)
+        record['state'] = 'rolling-back'
+        M.write_record(self.backup, record)
+        for path, (data, _) in original.items():
+            path.write_bytes(M.GATE if path in M.gate_paths() else data)
+            self.assertFalse(M.exchange_slot(path, self.backup).exists())
+        with self.assert_dependencies_synced_before_gates_reopen():
+            M.rollback(self.backup)
+        self.assertEqual(self.snapshot(), original)
+        self.assertEqual(M.load_backup(self.backup)['state'], 'rolled-back')
 
     def test_rollback_staging_preflight_precedes_every_source_write(self):
         M.apply(self.backup)

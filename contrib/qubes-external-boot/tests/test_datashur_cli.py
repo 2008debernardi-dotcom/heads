@@ -125,6 +125,7 @@ class ReviewFixTests(SubreaperTestCase):
         self.report = self.ram / 'exitrd-checked-test.json'
         self.active = self.boot / 'initramfs-test.img'
         self.image.write_bytes(b'NEW VERIFIED IMAGE\n')
+        self.image.chmod(0o600)
         self.active.write_bytes(b'ORIGINAL ACTIVE IMAGE\n')
         self.record.write_text(f'{digest(self.image.read_bytes())}  {self.image}\n')
         self.report.write_text(json.dumps(self.report_fields(), indent=2, sort_keys=True) + '\n')
@@ -579,6 +580,21 @@ umount() {
         self.assertEqual(self.active.read_bytes(), before)
         self.assertEqual(list(self.boot.glob('.datashur-*')), [])
 
+    def test_candidate_preserves_receipt_and_output_if_existing_image_is_not_private(self):
+        before = self.image.read_bytes()
+        receipt = self.record.read_bytes()
+        for case in ('readable', 'linked'):
+            with self.subTest(case=case):
+                self.image.chmod(0o644 if case == 'readable' else 0o600)
+                if case == 'linked':
+                    os.link(self.image, self.ram / 'second-name')
+                result = self.run_cli('candidate', 'test', mode='overwrite_candidate')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('private', result.stderr.lower())
+                self.assertFalse((self.root / 'dracut-called').exists())
+                self.assertEqual(self.image.read_bytes(), before)
+                self.assertEqual(self.record.read_bytes(), receipt)
+
     def test_candidate_rejects_symlink_before_dracut_can_write(self):
         self.image.unlink()
         self.image.symlink_to(self.active)
@@ -972,6 +988,7 @@ mount -t tmpfs -o mode=700 none "$ram"
 mkdir -m 700 "$ram/tmp" "$ram/peer" "$TEST_ROOT/backing"
 printf 'DUMMY HEADER\n' > "$ram/header.img"
 printf 'ORIGINAL' > "$ram/prova-test.img"
+chmod 600 "$ram/prova-test.img"
 printf 'RECEIPT' > "$ram/verified-test.sha256"
 refused() {
     if TEST_MODE=overwrite_candidate bash "$TEST_ROOT/datashur-maint" candidate test; then

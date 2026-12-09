@@ -282,11 +282,12 @@ class FixtureEnvironmentTests(unittest.TestCase):
             launcher = ('import signal,unittest; from inert_verdict import Verdict; '
                         'signal.signal(signal.SIGCHLD, signal.SIG_IGN); '
                         'r=unittest.TextTestRunner().run(Verdict("test_sample")); '
-                        'assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN; '
-                        'raise SystemExit(not r.wasSuccessful())')
+                        'assert signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN\n'
+                        'if not r.wasSuccessful(): raise SystemExit(1)\n'
+                        'raise SystemExit(77 if r.skipped else 0)')
             env = dict(os.environ, PYTHONPATH=os.pathsep.join((directory, str(Path(__file__).parent.resolve()))))
             for mode, status, message in [('fail', 1, 'intentional failure'),
-                                          ('skip', 0, 'skipped=1'), ('pass', 0, 'OK')]:
+                                          ('skip', 77, 'skipped=1'), ('pass', 0, 'OK')]:
                 marker = root / mode
                 with self.subTest(mode=mode):
                     result = subprocess.run([sys.executable, '-B', '-c', launcher], cwd=root,

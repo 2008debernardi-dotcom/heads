@@ -20,9 +20,9 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .fork_fixture import fixture_inode_flags
+    from .fork_fixture import SubreaperTestCase, fixture_inode_flags
 else:
-    from fork_fixture import fixture_inode_flags
+    from fork_fixture import SubreaperTestCase, fixture_inode_flags
 
 BASE = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('integration_under_test', BASE / 'integrate.py')
@@ -44,7 +44,7 @@ def stop_owned_session(process):
     process.wait(timeout=5)
 
 
-class IntegrationTests(unittest.TestCase):
+class IntegrationFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='exitrd-integration-inert-')
         self.addCleanup(self.tmp.cleanup)
@@ -65,6 +65,21 @@ class IntegrationTests(unittest.TestCase):
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(mock.patch.object(M, 'READY_PATH', self.root / 'retained-ready'))
 
+
+    def wait_for_child_ready(self, process, marker, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not marker.exists():
+            self.assertIsNone(os.waitid(os.P_PID, process.pid,
+                                        os.WEXITED | os.WNOWAIT | os.WNOHANG),
+                              'inert process exited before reporting readiness')
+            if time.monotonic() >= deadline:
+                self.fail('inert child readiness timed out before cancellation was tested')
+            time.sleep(.01)
+        # Children publish the complete PID with rename, never a partial write.
+        return int(marker.read_text())
+
+
+class IntegrationTests(IntegrationFixture):
     def test_install_is_opt_in_and_does_not_create_autoconfig(self):
         M.install()
         for path, content in M.targets().items():
@@ -371,7 +386,7 @@ class IntegrationTests(unittest.TestCase):
                  'printf candidate > ' + shlex.quote(str(image)) + '\n'
                  'printf "build diagnostics\\n"\n'
                  'printf "%s" "$scratch" > ' + shlex.quote(str(marker)) + '\n'
-                 'sleep 20\n')
+                 'exec sleep 20\n')
         real_wait = M.wait_for_exit
         def cancel_when_ready(proc, timeout, check_signals=None):
             deadline = time.monotonic() + 5
@@ -392,86 +407,6 @@ class IntegrationTests(unittest.TestCase):
         logs = list(self.ram.glob('exitrd-build-test-*.log'))
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0].read_bytes(), b'build diagnostics\n')
-
-    def test_cancelled_real_module_reclaims_its_builder_products_and_keeps_diagnostics(self):
-        M.install()
-        scratch_parent = self.ram / 'tmp'
-        previous = scratch_parent / 'v56-exitrd.previous'
-        previous.mkdir(parents=True)
-        (previous / 'raw.cpio').write_bytes(b'prior work')
-        marker = self.ram / 'module-ready'
-        common = self.root / 'common.sh'
-        common.write_text((BASE / 'datashur/common.sh').read_text().replace(
-            '/run/datashur-maint.lock', shlex.quote(str(self.root / 'maintenance.lock'))) + '\n' +
-                          'DS_RAM=' + shlex.quote(str(self.ram)) + '\n' +
-                          '\n'.join(name + '() { :; }' for name in
-                                    ('ds_host', 'ds_boot', 'ds_swap', 'ds_ram', 'ds_crypttab',
-                                     'ds_kernel', 'ds_fresh_header')) + '\n' +
-                          'stat() { if [[ $2 == %u:%a ]]; then printf "0:700\\n"; else command stat "$@"; fi; }\n' +
-                          'findmnt() { printf "%s\\n" "$DS_RAM"; }\n')
-        builder = self.root / 'inert-builder.py'
-        builder.write_text(
-            'from pathlib import Path\nimport sys,time\n'
-            'work=Path(sys.argv[sys.argv.index("--work")+1])\n'
-            '(work / "builder/tmp/inner").mkdir(parents=True)\n'
-            '(work / "builder/raw.cpio").write_bytes(b"raw archive" * 10000)\n'
-            '(work / "payload.cpio").write_bytes(b"payload archive" * 10000)\n'
-            '(work / "builder/tmp/inner/partial").write_bytes(b"partial archive" * 10000)\n'
-            '(work / "metadata.json").write_text("inert metadata\\n")\n'
-            '(work / "builder/dracut.log").write_text("inert dracut diagnostics\\n")\n'
-            '(work / "unrelated-private-file").write_text("DO_NOT_COPY_THIS_FILE")\n'
-            'print("outer build diagnostics", flush=True)\n'
-            'marker=Path(' + repr(str(marker)) + ')\n'
-            'temporary=marker.with_suffix(".tmp")\n'
-            'temporary.write_text(str(work))\ntemporary.replace(marker)\n'
-            'time.sleep(20)\n')
-        module = self.root / 'real-module.sh'
-        module.write_text((BASE / 'exitrd/module-setup.sh').read_text()
-                          .replace('/usr/local/lib/datashur-maint/common.sh', shlex.quote(str(common)))
-                          .replace('/usr/local/lib/v56-exitrd/payload-builder.py', shlex.quote(str(builder))))
-        # Keep BUILD, ds_build_guard, ds_output and module allocation real. Only
-        # host/dracut operations and the builder payload are inert; cancellation
-        # kills a real process group.
-        build = ('dracut() {\n'
-                 '  DRACUT_TMPDIR="$TMPDIR/dracut.stub"\n'
-                 '  initdir="$DRACUT_TMPDIR/initdir"\n'
-                 '  mkdir -p "$initdir"\n'
-                 '  printf outer-private-header > "$initdir/header-copy"\n'
-                 '  outfile="${@: -2:1}"\n'
-                 '  install_items=()\n'
-                 '  include_target=()\n'
-                 '  kernel=test\n'
-                 '  dfatal() { printf "unexpected fatal\\n"; }\n'
-                 '  . ' + shlex.quote(str(module)) + '\n'
-                 '  install\n'
-                 '}\n' + M.BUILD.replace('/usr/local/lib/datashur-maint/common.sh',
-                                           shlex.quote(str(common))))
-        real_wait = M.wait_for_exit
-        def cancel_when_ready(proc, timeout, check_signals=None):
-            deadline = time.monotonic() + 5
-            while not marker.exists():
-                self.assertIsNone(os.waitid(os.P_PID, proc.pid,
-                                            os.WEXITED | os.WNOWAIT | os.WNOHANG))
-                if time.monotonic() >= deadline:
-                    self.fail('real module did not create its builder products')
-                time.sleep(.005)
-            return real_wait(proc, .1, check_signals=check_signals)
-        with mock.patch.object(M, 'maintenance_guard'), mock.patch.object(M, 'BUILD', build), \
-                mock.patch.object(M, 'SAFE_ENV', dict(M.SAFE_ENV, HOME=str(self.root))), \
-                mock.patch.object(M, 'wait_for_exit', side_effect=cancel_when_ready):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                M.candidate('test')
-        self.assertEqual(set(scratch_parent.iterdir()), {previous})
-        self.assertFalse(Path(marker.read_text()).exists())
-        self.assertEqual((previous / 'raw.cpio').read_bytes(), b'prior work')
-        self.assertFalse((self.ram / 'prova-test.img').exists())
-        logs = list(self.ram.glob('exitrd-build-test-*.log'))
-        self.assertEqual(len(logs), 1)
-        diagnostics = logs[0].read_bytes()
-        for expected in (b'outer build diagnostics', b'inert metadata', b'inert dracut diagnostics'):
-            self.assertIn(expected, diagnostics)
-        for excluded in (b'DO_NOT_COPY_THIS_FILE', b'outer-private-header', b'raw archive', b'payload archive'):
-            self.assertNotIn(excluded, diagnostics)
 
     def test_retained_module_diagnostics_are_bounded_and_do_not_follow_links(self):
         scratch = self.ram / 'scratch'
@@ -532,7 +467,7 @@ class IntegrationTests(unittest.TestCase):
                         if scenario == 'partial':
                             dracut += '  return 7\n'
                         elif scenario == 'cancelled':
-                            dracut += '  touch ' + shlex.quote(str(copying)) + '\n  sleep 20\n'
+                            dracut += '  : > ' + shlex.quote(str(copying)) + '\n  exec sleep 20\n'
                         elif scenario == 'foreign':
                             # An independent entry occupies the public name before publication.
                             dracut += '  rm -f -- "$DS_RAM/prova-test.img"\n  printf FOREIGN > "$DS_RAM/prova-test.img"\n'
@@ -644,8 +579,8 @@ class IntegrationTests(unittest.TestCase):
                  'printf diagnostic > "$2/v56-exitrd.inert/builder/dracut.log"\n'
                  'printf candidate > "$2/prova-$1.img"\n'
                  'printf "build log\\n"\n'
-                 'touch ' + shlex.quote(str(marker)) + '\n' +
-                 ('sleep 20\n' if outcome == 'cancelled' else
+                 ': > ' + shlex.quote(str(marker)) + '\n' +
+                 ('exec sleep 20\n' if outcome == 'cancelled' else
                   'exit 7\n' if outcome == 'failed' else 'exit 0\n'))
         owners, processes, build_errors, removed = [], [], [], []
         real_temp = tempfile.mkdtemp
@@ -741,6 +676,78 @@ class IntegrationTests(unittest.TestCase):
             with self.subTest(signum=signum):
                 self.run_candidate_cleanup_signal('cancelled', signum)
 
+    def test_second_signal_at_legacy_cleanup_handoff_preserves_ownership_and_error(self):
+        M.install()
+        real_wait = M.wait_for_exit
+        original = KeyboardInterrupt('first interruption')
+        later = KeyboardInterrupt('second interruption')
+        def interrupt(signum, frame):
+            raise original if signum == signal.SIGINT else later
+
+        def cancel_after_claim(process, timeout, check_signals):
+            deadline = time.monotonic() + 5
+            while not ready.exists():
+                if time.monotonic() >= deadline:
+                    self.fail('builder did not claim the legacy output')
+                time.sleep(.005)
+            os.kill(os.getpid(), signal.SIGINT)
+            return real_wait(process, timeout, check_signals)
+
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, interrupt)
+            self.addCleanup(signal.signal, signum, previous)
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped), contextlib.ExitStack() as stack:
+                ram = self.ram / ('stopped' if stopped else 'unconfirmed')
+                ram.mkdir()
+                stack.enter_context(mock.patch.object(M, 'RAM', ram))
+                parent = ram / 'tmp'
+                parent.mkdir()
+                image, receipt = M.kernel_paths('test')
+                ready = ram / 'builder-ready'
+                build = ('set -eu\n'
+                         'printf partial > "$2/legacy-output"\n'
+                         'ln "$2/legacy-output" ' + shlex.quote(str(image)) + '\n'
+                         'printf diagnostic\n'
+                         ': > ' + shlex.quote(str(ready)) + '\nexec sleep 20')
+                stack.enter_context(mock.patch.object(M, 'maintenance_guard'))
+                stack.enter_context(mock.patch.object(M, 'BUILD', build))
+                stack.enter_context(mock.patch.object(M, 'wait_for_exit', side_effect=cancel_after_claim))
+                if not stopped:
+                    # Still reap the real leader; model an unconfirmed group.
+                    real_stop = M.wait_for_build_group
+                    def unconfirmed(proc):
+                        self.assertTrue(real_stop(proc))
+                        return False
+                    stack.enter_context(mock.patch.object(M, 'wait_for_build_group', side_effect=unconfirmed))
+                verify = stack.enter_context(mock.patch.object(M, 'verify'))
+                sent = []
+                def interrupt_handoff(frame, event, arg):
+                    if (frame.f_code is M.build_trial_image.__code__ and event == 'line' and not sent
+                            and isinstance(sys.exc_info()[1], (KeyboardInterrupt, M.BuildNotStopped))):
+                        sent.append(sys.exc_info()[1])
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return interrupt_handoff
+                previous_trace = sys.gettrace()
+                try:
+                    sys.settrace(interrupt_handoff)
+                    with self.assertRaises((KeyboardInterrupt, M.BuildNotStopped)) as raised:
+                        M.candidate('test')
+                finally:
+                    sys.settrace(previous_trace)
+                self.assertEqual(len(sent), 1)
+                verify.assert_not_called()
+                self.assertFalse(receipt.exists())
+                if stopped:
+                    self.assertFalse(image.exists(), 'incomplete legacy image survived cancellation')
+                    self.assertEqual(list(parent.iterdir()), [])
+                    self.assertIs(raised.exception, original)
+                else:
+                    scratch, = parent.iterdir()
+                    self.assertTrue(image.samefile(scratch / 'legacy-output'))
+                    self.assertIsInstance(raised.exception, M.BuildNotStopped)
+                    self.assertIn(str(scratch), str(raised.exception))
+
     def test_interrupted_publication_reports_verify_only_for_its_surviving_image(self):
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
@@ -833,143 +840,6 @@ class IntegrationTests(unittest.TestCase):
                         elif state == 'early':
                             self.assertFalse(image.exists())
                 image.unlink(missing_ok=True)
-
-    @contextlib.contextmanager
-    def reader_release_pipe(self):
-        reader, owner = os.pipe()
-        try:
-            yield reader
-        finally:
-            os.close(owner)
-            os.close(reader)
-
-    def test_query_timeout_allows_verifier_to_reap_separate_session_child(self):
-        with self.reader_release_pipe() as fd:
-            self.run_interrupted_verifier(subprocess.TimeoutExpired, fd)
-
-    def test_query_interrupt_allows_verifier_to_reap_separate_session_child(self):
-        with self.reader_release_pipe() as fd:
-            self.run_interrupted_verifier(KeyboardInterrupt, fd)
-
-    def test_fixture_releases_unannounced_reader_after_verifier_is_killed(self):
-        reader = None
-        wait_for_marker = self.wait_for_child_ready
-        def stop_verifier(process, marker):
-            nonlocal reader
-            pid = wait_for_marker(process, marker.with_suffix('.waiting'))
-            reader = os.pidfd_open(pid)
-            self.assertEqual(os.getsid(pid), pid)
-            self.assertFalse(marker.exists(), 'reader announced readiness before release')
-            os.kill(process.pid, signal.SIGKILL)
-            raise RuntimeError('verifier stopped before readiness')
-        try:
-            with self.reader_release_pipe() as fd:
-                with mock.patch.object(self, 'wait_for_child_ready', side_effect=stop_verifier), \
-                        self.assertRaisesRegex(RuntimeError, 'verifier stopped before readiness'):
-                    self.run_interrupted_verifier(KeyboardInterrupt, fd, wait_for_eof=True)
-                events = select.poll()
-                events.register(reader, select.POLLIN)
-                self.assertFalse(events.poll(0), 'reader exited while the release writer was still open')
-            # Only the fallback is being tested here: a killed verifier cannot
-            # reap its child. The regular cancellation tests check reap with
-            # this pipe still open.
-            self.assertTrue(events.poll(2000), 'fixture EOF left the reader running')
-        finally:
-            if reader is not None:
-                try:
-                    signal.pidfd_send_signal(reader, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(reader)
-
-    def wait_for_child_ready(self, process, marker, timeout=5):
-        deadline = time.monotonic() + timeout
-        while not marker.exists():
-            self.assertIsNone(os.waitid(os.P_PID, process.pid,
-                                        os.WEXITED | os.WNOWAIT | os.WNOHANG),
-                              'inert process exited before reporting readiness')
-            if time.monotonic() >= deadline:
-                self.fail('inert child readiness timed out before cancellation was tested')
-            time.sleep(.01)
-        # Children publish the complete PID with rename, never a partial write.
-        return int(marker.read_text())
-
-    def run_interrupted_verifier(self, exception, reader_fd, *, wait_for_eof=False):
-        marker = self.root / 'child.pid'
-        verifier = self.root / 'inert-verifier.py'
-        # Exercise the actual verifier signal handler and bounded child reader.
-        # Startup deliberately takes longer than the later .6 s capture timeout.
-        # The separate readiness wait finishes before that timeout starts.
-        child_code = f'''import os, select, sys
-from pathlib import Path
-fd = int(sys.argv[1])
-marker = Path({str(marker)!r})
-temporary = marker.with_suffix(".tmp")
-if {wait_for_eof!r}:
-    temporary.write_text(str(os.getpid()))
-    temporary.replace(marker.with_suffix(".waiting"))
-    sys.exit(0 if os.read(fd, 1) == b"" else 1)
-if select.select([fd], [], [], .8)[0]:
-    sys.exit(0)
-temporary.write_text(str(os.getpid()))
-temporary.replace(marker)
-select.select([fd], [], [], 20)
-'''
-        waited = self.root / 'reader-wait-status'
-        verifier.write_text(
-            'import importlib.util,sys\nfrom pathlib import Path\nsys.dont_write_bytecode=True\n'
-            's=importlib.util.spec_from_file_location("v", ' + repr(str(BASE / 'exitrd/candidate-verify.py')) + ')\n'
-            'v=importlib.util.module_from_spec(s); s.loader.exec_module(v)\n'
-            'real_wait=v.subprocess.Popen.wait\n'
-            'def record_wait(process, *args, **kwargs):\n'
-            ' status=real_wait(process, *args, **kwargs)\n'
-            f' Path({str(waited)!r}).write_text(f"{{process.pid}} {{status}}")\n'
-            ' return status\n'
-            'v.subprocess.Popen.wait=record_wait\n'
-            'fd=int(sys.argv[1])\n'
-            'v.verify_candidate=lambda *a: v.bounded_command([sys.executable,"-c",'
-            + repr(child_code) + ',str(fd)],64,pass_fds=(fd,))\n'
-            'sys.exit(v.main(["--image","inert","--kernel","inert"]))\n')
-        real_output = M.query_output
-        def read_output(process, timeout, **kwargs):
-            nonlocal child_handle
-            if not kwargs.get('stop_at_exit'):
-                # Test cancellation of a ready reader, independently of startup.
-                # query already owns the process handle if readiness fails.
-                child_pid = self.wait_for_child_ready(process, marker)
-                child_handle = os.pidfd_open(child_pid)
-                if exception is KeyboardInterrupt:
-                    raise KeyboardInterrupt
-            return real_output(process, timeout, **kwargs)
-        child_handle = None
-        # The reader inherits only the read end at spawn. EOF releases it even
-        # if the verifier dies before the fixture can learn its PID.
-        try:
-            with mock.patch.object(M, 'query_output', side_effect=read_output), self.assertRaises(exception):
-                M.query([sys.executable, str(verifier), str(reader_fd)], timeout=.6,
-                        maintenance_lock_fd=reader_fd)
-            self.assertIsNotNone(child_handle, 'cancellation must follow child readiness')
-            self.assertTrue(waited.exists(), 'verifier did not collect the reader exit status')
-            self.assertEqual(waited.read_text(), f'{marker.read_text()} {-signal.SIGKILL}')
-            # Signal 0 still sees a zombie. The pidfd cannot refer to a reused PID.
-            deadline = time.monotonic() + 1
-            while True:
-                try:
-                    signal.pidfd_send_signal(child_handle, 0)
-                except ProcessLookupError:
-                    break
-                if time.monotonic() >= deadline:
-                    self.fail('verifier child was not reaped after cancellation')
-                time.sleep(.01)
-        finally:
-            if child_handle is not None:
-                try:
-                    signal.pidfd_send_signal(child_handle, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                finally:
-                    os.close(child_handle)
 
     def test_query_signal_at_spawn_handoff_reaps_the_child(self):
         # Trace the real Popen constructor's return, before its caller receives
@@ -1522,6 +1392,235 @@ if verify_image test; then exit 0; else exit 1; fi
             with mock.patch.object(M.sys,'argv',['exitrd-r4.py',action]), mock.patch.object(M,'host_check') as host, contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(M.main(),2)
                 host.assert_not_called()
+
+
+class ProcessCancellationTests(SubreaperTestCase, IntegrationFixture):
+    set_up_subreaper = IntegrationFixture.setUp
+
+    def test_cancelled_real_module_reclaims_its_builder_products_and_keeps_diagnostics(self):
+        M.install()
+        scratch_parent = self.ram / 'tmp'
+        previous = scratch_parent / 'v56-exitrd.previous'
+        previous.mkdir(parents=True)
+        (previous / 'raw.cpio').write_bytes(b'prior work')
+        marker = self.ram / 'module-ready'
+        common = self.root / 'common.sh'
+        common.write_text((BASE / 'datashur/common.sh').read_text().replace(
+            '/run/datashur-maint.lock', shlex.quote(str(self.root / 'maintenance.lock'))) + '\n' +
+                          'DS_RAM=' + shlex.quote(str(self.ram)) + '\n' +
+                          '\n'.join(name + '() { :; }' for name in
+                                    ('ds_host', 'ds_boot', 'ds_swap', 'ds_ram', 'ds_crypttab',
+                                     'ds_kernel', 'ds_fresh_header')) + '\n' +
+                          'stat() { if [[ $2 == %u:%a ]]; then printf "0:700\\n"; else command stat "$@"; fi; }\n' +
+                          'findmnt() { printf "%s\\n" "$DS_RAM"; }\n')
+        builder = self.root / 'inert-builder.py'
+        builder.write_text(
+            'from pathlib import Path\nimport os,sys,time\n'
+            'work=Path(sys.argv[sys.argv.index("--work")+1])\n'
+            '(work / "builder/tmp/inner").mkdir(parents=True)\n'
+            '(work / "builder/raw.cpio").write_bytes(b"raw archive" * 10000)\n'
+            '(work / "payload.cpio").write_bytes(b"payload archive" * 10000)\n'
+            '(work / "builder/tmp/inner/partial").write_bytes(b"partial archive" * 10000)\n'
+            '(work / "metadata.json").write_text("inert metadata\\n")\n'
+            '(work / "builder/dracut.log").write_text("inert dracut diagnostics\\n")\n'
+            '(work / "unrelated-private-file").write_text("DO_NOT_COPY_THIS_FILE")\n'
+            'print("outer build diagnostics", flush=True)\n'
+            'marker=Path(' + repr(str(marker)) + ')\n'
+            'temporary=marker.with_suffix(".tmp")\n'
+            'temporary.write_text(f"{os.getpid()}\\n{work}")\ntemporary.replace(marker)\n'
+            'time.sleep(20)\n')
+        module = self.root / 'real-module.sh'
+        module.write_text((BASE / 'exitrd/module-setup.sh').read_text()
+                          .replace('/usr/local/lib/datashur-maint/common.sh', shlex.quote(str(common)))
+                          .replace('/usr/local/lib/v56-exitrd/payload-builder.py', shlex.quote(str(builder))))
+        # Keep BUILD, ds_build_guard, ds_output and module allocation real. Only
+        # host/dracut operations and the builder payload are inert; cancellation
+        # kills a real process group.
+        build = ('dracut() {\n'
+                 '  DRACUT_TMPDIR="$TMPDIR/dracut.stub"\n'
+                 '  initdir="$DRACUT_TMPDIR/initdir"\n'
+                 '  mkdir -p "$initdir"\n'
+                 '  printf outer-private-header > "$initdir/header-copy"\n'
+                 '  outfile="${@: -2:1}"\n'
+                 '  install_items=()\n'
+                 '  include_target=()\n'
+                 '  kernel=test\n'
+                 '  dfatal() { printf "unexpected fatal\\n"; }\n'
+                 '  . ' + shlex.quote(str(module)) + '\n'
+                 '  install\n'
+                 '}\n' + M.BUILD.replace('/usr/local/lib/datashur-maint/common.sh',
+                                           shlex.quote(str(common))))
+        real_wait = M.wait_for_exit
+        def cancel_when_ready(proc, timeout, check_signals=None):
+            deadline = time.monotonic() + 5
+            while not marker.exists():
+                self.assertIsNone(os.waitid(os.P_PID, proc.pid,
+                                            os.WEXITED | os.WNOWAIT | os.WNOHANG))
+                if time.monotonic() >= deadline:
+                    self.fail('real module did not create its builder products')
+                time.sleep(.005)
+            return real_wait(proc, .1, check_signals=check_signals)
+        exited = None
+        real_killpg = os.killpg
+        def reap_worker_before_probe(pgid, sig):
+            nonlocal exited
+            if sig == 0 and exited is None and marker.exists():
+                # wait_for_build_group has collected the leader. Act as init
+                # only for this known orphan, without touching live workers.
+                worker = int(marker.read_text().splitlines()[0])
+                exited = os.waitid(os.P_PID, worker, os.WEXITED | os.WNOHANG)
+            return real_killpg(pgid, sig)
+
+        with mock.patch.object(M, 'maintenance_guard'), mock.patch.object(M, 'BUILD', build), \
+                mock.patch.object(M, 'SAFE_ENV', dict(M.SAFE_ENV, HOME=str(self.root))), \
+                mock.patch.object(M, 'wait_for_exit', side_effect=cancel_when_ready), \
+                mock.patch.object(os, 'killpg', side_effect=reap_worker_before_probe):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                M.candidate('test')
+        self.assertEqual(set(scratch_parent.iterdir()), {previous})
+        self.assertIsNotNone(exited, 'inert builder should have been adopted and reaped')
+        worker, work = marker.read_text().splitlines()
+        self.assertEqual((exited.si_pid, exited.si_code, exited.si_status),
+                         (int(worker), os.CLD_KILLED, signal.SIGKILL))
+        self.assertFalse(Path(work).exists())
+        self.assertEqual((previous / 'raw.cpio').read_bytes(), b'prior work')
+        self.assertFalse((self.ram / 'prova-test.img').exists())
+        logs = list(self.ram.glob('exitrd-build-test-*.log'))
+        self.assertEqual(len(logs), 1)
+        diagnostics = logs[0].read_bytes()
+        for expected in (b'outer build diagnostics', b'inert metadata', b'inert dracut diagnostics'):
+            self.assertIn(expected, diagnostics)
+        for excluded in (b'DO_NOT_COPY_THIS_FILE', b'outer-private-header', b'raw archive', b'payload archive'):
+            self.assertNotIn(excluded, diagnostics)
+
+
+    @contextlib.contextmanager
+    def reader_release_pipe(self):
+        reader, owner = os.pipe()
+        try:
+            yield reader
+        finally:
+            os.close(owner)
+            os.close(reader)
+
+    def test_query_timeout_allows_verifier_to_reap_separate_session_child(self):
+        with self.reader_release_pipe() as fd:
+            self.run_interrupted_verifier(subprocess.TimeoutExpired, fd)
+
+    def test_query_interrupt_allows_verifier_to_reap_separate_session_child(self):
+        with self.reader_release_pipe() as fd:
+            self.run_interrupted_verifier(KeyboardInterrupt, fd)
+
+    def test_fixture_releases_unannounced_reader_after_verifier_is_killed(self):
+        reader = None
+        wait_for_marker = self.wait_for_child_ready
+        def stop_verifier(process, marker):
+            nonlocal reader
+            pid = wait_for_marker(process, marker.with_suffix('.waiting'))
+            reader = os.pidfd_open(pid)
+            self.assertEqual(os.getsid(pid), pid)
+            self.assertFalse(marker.exists(), 'reader announced readiness before release')
+            os.kill(process.pid, signal.SIGKILL)
+            raise RuntimeError('verifier stopped before readiness')
+        try:
+            with self.reader_release_pipe() as fd:
+                with mock.patch.object(self, 'wait_for_child_ready', side_effect=stop_verifier), \
+                        self.assertRaisesRegex(RuntimeError, 'verifier stopped before readiness'):
+                    self.run_interrupted_verifier(KeyboardInterrupt, fd, wait_for_eof=True)
+                events = select.poll()
+                events.register(reader, select.POLLIN)
+                self.assertFalse(events.poll(0), 'reader exited while the release writer was still open')
+            # Only the fallback is being tested here: a killed verifier cannot
+            # reap its child. The regular cancellation tests check reap with
+            # this pipe still open.
+            self.assertTrue(events.poll(2000), 'fixture EOF left the reader running')
+            exited = os.waitid(os.P_PIDFD, reader, os.WEXITED | os.WNOHANG)
+            self.assertIsNotNone(exited, 'subreaper did not collect the adopted reader')
+            self.assertEqual((exited.si_code, exited.si_status), (os.CLD_EXITED, 0))
+        finally:
+            if reader is not None:
+                try:
+                    signal.pidfd_send_signal(reader, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(reader)
+
+    def run_interrupted_verifier(self, exception, reader_fd, *, wait_for_eof=False):
+        marker = self.root / 'child.pid'
+        verifier = self.root / 'inert-verifier.py'
+        # Exercise the actual verifier signal handler and bounded child reader.
+        # Startup deliberately takes longer than the later .6 s capture timeout.
+        # The separate readiness wait finishes before that timeout starts.
+        child_code = f'''import os, select, sys
+from pathlib import Path
+fd = int(sys.argv[1])
+marker = Path({str(marker)!r})
+temporary = marker.with_suffix(".tmp")
+if {wait_for_eof!r}:
+    temporary.write_text(str(os.getpid()))
+    temporary.replace(marker.with_suffix(".waiting"))
+    sys.exit(0 if os.read(fd, 1) == b"" else 1)
+if select.select([fd], [], [], .8)[0]:
+    sys.exit(0)
+temporary.write_text(str(os.getpid()))
+temporary.replace(marker)
+select.select([fd], [], [], 20)
+'''
+        waited = self.root / 'reader-wait-status'
+        verifier.write_text(
+            'import importlib.util,sys\nfrom pathlib import Path\nsys.dont_write_bytecode=True\n'
+            's=importlib.util.spec_from_file_location("v", ' + repr(str(BASE / 'exitrd/candidate-verify.py')) + ')\n'
+            'v=importlib.util.module_from_spec(s); s.loader.exec_module(v)\n'
+            'real_wait=v.subprocess.Popen.wait\n'
+            'def record_wait(process, *args, **kwargs):\n'
+            ' status=real_wait(process, *args, **kwargs)\n'
+            f' Path({str(waited)!r}).write_text(f"{{process.pid}} {{status}}")\n'
+            ' return status\n'
+            'v.subprocess.Popen.wait=record_wait\n'
+            'fd=int(sys.argv[1])\n'
+            'v.verify_candidate=lambda *a: v.bounded_command([sys.executable,"-c",'
+            + repr(child_code) + ',str(fd)],64,pass_fds=(fd,))\n'
+            'sys.exit(v.main(["--image","inert","--kernel","inert"]))\n')
+        real_output = M.query_output
+        def read_output(process, timeout, **kwargs):
+            nonlocal child_handle
+            if not kwargs.get('stop_at_exit'):
+                # Test cancellation of a ready reader, independently of startup.
+                # query already owns the process handle if readiness fails.
+                child_pid = self.wait_for_child_ready(process, marker)
+                child_handle = os.pidfd_open(child_pid)
+                if exception is KeyboardInterrupt:
+                    raise KeyboardInterrupt
+            return real_output(process, timeout, **kwargs)
+        child_handle = None
+        # The reader inherits only the read end at spawn. EOF releases it even
+        # if the verifier dies before the fixture can learn its PID.
+        try:
+            with mock.patch.object(M, 'query_output', side_effect=read_output), self.assertRaises(exception):
+                M.query([sys.executable, str(verifier), str(reader_fd)], timeout=.6,
+                        maintenance_lock_fd=reader_fd)
+            self.assertIsNotNone(child_handle, 'cancellation must follow child readiness')
+            self.assertTrue(waited.exists(), 'verifier did not collect the reader exit status')
+            self.assertEqual(waited.read_text(), f'{marker.read_text()} {-signal.SIGKILL}')
+            # Signal 0 still sees a zombie. The pidfd cannot refer to a reused PID.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    signal.pidfd_send_signal(child_handle, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail('verifier child was not reaped after cancellation')
+                time.sleep(.01)
+        finally:
+            if child_handle is not None:
+                try:
+                    signal.pidfd_send_signal(child_handle, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(child_handle)
 
 
 if __name__ == '__main__':

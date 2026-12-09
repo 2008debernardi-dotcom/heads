@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Narrow, code-only V56 migration. Generate the standalone delivery first."""
 import base64
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -23,6 +24,14 @@ if 'core' not in globals():
 
 DATASHUR_FILES = {}  # populated by make-local-delivery.py
 PREVIOUS_COMMON = ''  # populated by make-local-delivery.py
+# Complete exitrd installed by the published 8fffd249 delivery.
+R36_EXITRD_HASHES = {
+    'payload-builder.py': 'bca29ef7f3e2949d73e9860e83c4a095393bfb1f483d234602c83b5557adf0e7',
+    'candidate-verify.py': 'a85b1f473d42300b7a9077bdaa31301a57e820a7abf7b4a08709311a88be8fa5',
+    'header-verify.sh': 'a27b5d98712cc4ea8c2f1e82bcd1785ebeca9941bb59c316c95489badcd9ddf1',
+    'stage-exitrd.sh': '6adce276d7bcc1cc13946196a5b17f349abee1ae7447e604f900cfcf6fda87d6',
+    'module-setup.sh': '35dfcc37622b185d308e5d1f4a6cb5cb6b5b11095daa9a8df18cb3d80ff06c25',
+}
 # Exact installed R6 inventory from commit 93b1228e1a1ea15dacc95c6b5148e45110fe71d0.
 PREVIOUS_EXITRD_HASHES = {
     'payload-builder.py': 'e7bd294f143f3b65123ccd77929cd71dafe27d2c02ac5442be966e189e10a137',
@@ -55,10 +64,11 @@ MAX_BACKUP = 4 * 1024 * 1024
 PREVIOUS_PROFILE_PAIRS = {('original-v56', 'original-r4'), ('reviewed-public', 'original-r4'),
                           ('original-v56', 'previous-r6'), ('reviewed-public', 'previous-r6'),
                           ('reviewed-r6', 'previous-r6')}
-PROFILE_PAIRS = PREVIOUS_PROFILE_PAIRS | {
-    # The trial installer can add current exitrd to each older complete CLI.
-    ('original-v56', 'fixed'), ('reviewed-public', 'fixed'), ('reviewed-r6', 'fixed'),
-    ('reviewed-r6-hardened', 'fixed')}
+# Each trial installer can add its exitrd to any supported maintenance profile.
+R36_TRIAL_PROFILES = ('original-v56', 'reviewed-public', 'reviewed-r6', 'published-r36')
+R36_PROFILE_PAIRS = PREVIOUS_PROFILE_PAIRS | {(name, 'published-r36') for name in R36_TRIAL_PROFILES}
+TRIAL_PROFILES = (*R36_TRIAL_PROFILES, 'reviewed-r6-hardened')
+PROFILE_PAIRS = R36_PROFILE_PAIRS | {(name, 'fixed') for name in TRIAL_PROFILES}
 
 
 def need(condition, message):
@@ -98,18 +108,21 @@ def identify_datashur(data):
     files = {str(p): core.sha(data[p]) for p in DS_TARGETS.values() if p != core.COMMON}
     matches = [p['name'] for p in core.BASELINE_PROFILES
                if p['common_sha256'] == core.sha(normalized) and p['files'] == files]
-    need(len(matches) == 1 and matches[0] in {'original-v56', 'reviewed-public', 'reviewed-r6', 'reviewed-r6-hardened'},
+    need(len(matches) == 1 and matches[0] in TRIAL_PROFILES,
          'Backup maintenance sources do not match one reviewed profile.')
     return matches[0], identifiers
 
 
 def identify_exitrd(data):
-    if all(data[p] == b for p, b in core.targets().items()):
+    targets = core.targets()
+    if all(data[p] == b for p, b in targets.items()):
         return 'fixed'
-    if all(core.sha(data[p]) == PREVIOUS_EXITRD_HASHES[p.name] for p in core.targets()):
+    hashes = {p.name: core.sha(data[p]) for p in targets}
+    if hashes == R36_EXITRD_HASHES:
+        return 'published-r36'
+    if hashes == PREVIOUS_EXITRD_HASHES:
         return 'previous-r6'
-    need(all(core.sha(data[p]) == OLD_EXITRD_HASHES[p.name] for p in core.targets()),
-         'Exitrd sources are unknown or mixed.')
+    need(hashes == OLD_EXITRD_HASHES, 'Exitrd sources are unknown or mixed.')
     return 'original-r4'
 
 
@@ -135,8 +148,17 @@ def backup_delivery(record, identifiers=None):
         saved_common = base64.b64decode(record['files'][str(core.COMMON)]['old'], validate=True)
         _, identifiers = core.normalize_common(saved_common)
     hashes = {Path(path): item['new_sha256'] for path, item in record['files'].items()}
-    if hashes == {p: core.sha(data) for p, data in desired(identifiers).items()}:
+    current = {p: core.sha(data) for p, data in desired(identifiers).items()}
+    if hashes == current:
         return 'current'
+    for profile in core.BASELINE_PROFILES:
+        if profile['name'] == 'published-r36':
+            # R36 and this delivery instantiate the same installation-specific common.sh.
+            published = {Path(p): value for p, value in profile['files'].items()}
+            published[core.COMMON] = current[core.COMMON]
+            published.update({p: R36_EXITRD_HASHES[p.name] for p in core.targets()})
+            if hashes == published:
+                return 'published-r36'
     need(hashes == previous_target_hashes(identifiers),
          'Backup targets do not match one complete current or historical R6 delivery.')
     return 'previous-r6'
@@ -285,7 +307,7 @@ def active_records(*, durable=False):
                  f'Expected a terminal migration record in the retained archive: {path}.')
         if durable and record is not None and record['state'] not in PENDING:
             core.fsync_dir(path)
-        historical = record is not None and record['state'] == 'applied' and backup_delivery(record) == 'previous-r6'
+        historical = record is not None and record['state'] == 'applied' and backup_delivery(record) != 'current'
         if record is not None and record['state'] not in {'rolled-back', 'cancelled'} and not historical:
             records[path] = record
     return records
@@ -386,6 +408,25 @@ class SourceChanged(core.IntegrationError):
     """Stop the transaction without undoing a concurrent source change."""
 
 
+class ApplyPublications(ExitStack):
+    """Pin each staged inode through this apply and its automatic recovery."""
+
+    def __init__(self):
+        super().__init__()
+        self.files = {}
+
+    def exchange(self, staged, path, data):
+        pin = self.enter_context(staged.open('rb'))
+        info = os.fstat(pin.fileno())
+        try:
+            core.rename_atomic(staged, path, 2)
+        finally:
+            # Even an interrupt at syscall return cannot hide a completed
+            # exchange. Its private name now holds the displaced inode.
+            if not os.path.samestat(info, staged.lstat()):
+                self.files[path] = (info, data)
+
+
 def exchange_slot(path, backup):
     # The source and its root-private exchange directory share a mount. Derive
     # the recovery location from the existing journal without changing its schema.
@@ -393,7 +434,7 @@ def exchange_slot(path, backup):
     return core.staging_parent(path) / ('.v56-r6-exchange-' + key)
 
 
-def release_displaced(path, saved, mode, digest):
+def release_displaced(path, saved, mode, digest, expected_inode=None):
     # A writer can keep the old inode open across the exchange and finish a
     # save later. Take a read lease before checking its bytes and unlinking.
     recovery = (f'Conflicting file retained at {saved} (live path {path}). After writers finish, '
@@ -403,7 +444,9 @@ def release_displaced(path, saved, mode, digest):
         fd = os.open(saved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
-            if core.sha(core.trusted_bytes(saved)) != digest or stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+            info = os.fstat(fd)
+            if ((expected_inode is not None and info.st_ino != expected_inode)
+                    or core.sha(core.trusted_bytes(saved)) != digest or stat.S_IMODE(info.st_mode) != mode):
                 raise SourceChanged(recovery)
             saved.unlink()
         finally:
@@ -426,7 +469,7 @@ def finish_exchange(path, slot, mode):
         if saved.name == 'preparing':
             saved.unlink()  # No exchange can use this unpublished staging name.
         else:
-            match = re.fullmatch(r'([1-9][0-9]*)-([0-9a-f]{64})', saved.name)
+            match = re.fullmatch(r'([1-9][0-9]*)-([0-9a-f]{64})(?:-([1-9][0-9]*))?', saved.name)
             need(match is not None, f'Unrecognized exchange entry: {saved}.')
             if saved.lstat().st_ino == int(match[1]):
                 saved.unlink()  # Still our staged inode; no exchange took place.
@@ -435,13 +478,13 @@ def finish_exchange(path, slot, mode):
                 # displaced inode, including when recovering after SIGKILL.
                 need(core.mount_identity(path) == filesystem, f'Live source is on another mount: {path}.')
                 core.fsync_publication(path, slot)
-                release_displaced(path, saved, mode, match[2])
+                release_displaced(path, saved, mode, match[2], int(match[3]) if match[3] else None)
         core.fsync_dir(slot)
     slot.rmdir()
     core.fsync_dir(slot.parent)
 
 
-def replace_file(path, data, mode, *, expected=None, backup=None):
+def replace_file(path, data, mode, *, expected=None, backup=None, publications=None):
     core.trusted_parents(path)
     staging = core.staging_directory(path)
     if expected is not None:
@@ -455,13 +498,22 @@ def replace_file(path, data, mode, *, expected=None, backup=None):
             out.flush()
             os.fsync(out.fileno())
             inode = os.fstat(out.fileno()).st_ino
-        if core.trusted_bytes(path) != expected or stat.S_IMODE(path.lstat().st_mode) != mode:
+        claim = publications.files.get(path) if publications is not None else None
+        current = core.trusted_bytes(path)
+        info = path.lstat()
+        if current != expected or stat.S_IMODE(info.st_mode) != mode or (claim and not os.path.samestat(info, claim[0])):
             finish_exchange(path, slot, mode)
             raise SourceChanged(f'Later change at {path}; refusing to overwrite it.')
-        saved = slot / f'{inode}-{core.sha(expected)}'
+        # If this apply owns the live file, recovery must also recognize a
+        # different displaced inode with identical bytes after an interrupt.
+        suffix = f'-{claim[0].st_ino}' if claim else ''
+        saved = slot / f'{inode}-{core.sha(expected)}{suffix}'
         preparing.rename(saved)
         core.fsync_dir(slot)
-        core.rename_atomic(saved, path, 2)  # RENAME_EXCHANGE keeps both inodes.
+        if publications is None:
+            core.rename_atomic(saved, path, 2)
+        else:
+            publications.exchange(saved, path, data)
         finish_exchange(path, slot, mode)
         return
     temporary = None
@@ -523,12 +575,14 @@ def load_backup(path, *, archived=False, retained=False):
     need(pair in PROFILE_PAIRS, 'The backup mixes different reviewed versions.')
     need(record['root_uuid'] == identifiers['DS_ROOT_UUID'], 'Backup root identity differs.')
     delivery = backup_delivery(record, identifiers)
+    need(delivery != 'published-r36' or pair in R36_PROFILE_PAIRS,
+         'Published R36 backup contains an unsupported original inventory.')
     need(delivery != 'previous-r6' or pair in PREVIOUS_PROFILE_PAIRS,
          'Historical R6 backup contains an unsupported original inventory.')
     return record
 
 
-def restore(path):
+def restore(path, *, publications=None):
     # Recovery restores code only. A completed old prepare may have left its
     # RAM workspace mounted/populated; preserve it so the restored CLI can finish.
     processes_idle()
@@ -561,22 +615,35 @@ def restore(path):
             need(record['state'] in {'applying', 'rolling-back'}, f'Unexpected exchange directory: {slot}.')
             core.staging_directory(target)
             finish_exchange(target, slot, record['files'][str(target)]['mode'])
+    def matches_backup(p):
+        return core.trusted_bytes(p) == old[p] and stat.S_IMODE(p.lstat().st_mode) == record['files'][str(p)]['mode']
+
     if record['state'] == 'rolled-back':
-        need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == record['files'][str(p)]['mode']
-                 for p, b in old.items()), 'This rollback already finished; current sources no longer match it.')
+        need(all(matches_backup(p) for p in old), 'This rollback already finished; current sources no longer match it.')
         core.fsync_dir(path)
         print('CODE_ALREADY_ROLLED_BACK; no sources or backup records changed.')
         return
     # Complete global preflight: never overwrite an owner's subsequent changes.
+    # A running apply knows exactly which source inodes it published. An
+    # explicit rollback after a restart has only the reviewed journal.
+    owned = old if publications is None else publications.files
     current_data = {}
     for p, b in old.items():
         item = record['files'][str(p)]
         current = core.trusted_bytes(p)
         current_data[p] = current
-        need(current == b or core.sha(current) == item['new_sha256'] or (p in gate_paths() and current == GATE),
-             f'Later change at {p}; refusing to overwrite it.')
-        need(stat.S_IMODE(p.lstat().st_mode) == item['mode'], f'Permissions changed at {p}.')
-    writes = [p for p in old if p in gate_paths() or current_data[p] != old[p]]
+        info = p.lstat()
+        if publications is None:
+            matches = current == b or core.sha(current) == item['new_sha256'] or (p in gate_paths() and current == GATE)
+        elif p in owned:
+            published_inode, published_data = owned[p]
+            matches = os.path.samestat(info, published_inode) and current == published_data
+        else:
+            matches = current == b
+        need(matches, f'Later change at {p}; refusing to overwrite it.')
+        need(stat.S_IMODE(info.st_mode) == item['mode'], f'Permissions changed at {p}.')
+    gates = [p for p in gate_paths() if p in owned]
+    writes = [p for p in owned if p in gates or current_data[p] != old[p]]
     directories = set()
     for p in writes:
         try:
@@ -595,17 +662,23 @@ def restore(path):
         require_exchange_support(directory)
     record['state'] = 'rolling-back'
     write_record(path, record)
-    for p in gate_paths():
-        replace_file(p, GATE, record['files'][str(p)]['mode'], expected=current_data[p], backup=path)
+    for p in gates:
+        replace_file(p, GATE, record['files'][str(p)]['mode'], expected=current_data[p], backup=path,
+                     publications=publications)
         current_data[p] = GATE
     processes_idle()  # Catch an old CLI that entered before its gate; preserve RAM.
     for p in ordered(old):
         if p == gate_paths()[1]:
             sync_source_directories(old)
-        if current_data[p] != old[p]:
-            replace_file(p, old[p], record['files'][str(p)]['mode'], expected=current_data[p], backup=path)
-    need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == record['files'][str(p)]['mode']
-             for p, b in old.items()), 'Restored sources did not verify.')
+            if publications is not None:
+                # A nonparticipating dependency may have changed during recovery.
+                # Detect it while the entrypoints under our control are still gated.
+                for source in old.keys() - gates:
+                    need(matches_backup(source), f'Later change at {source}; reconcile it before reopening gates.')
+        if p in owned and current_data[p] != old[p]:
+            replace_file(p, old[p], record['files'][str(p)]['mode'], expected=current_data[p], backup=path,
+                         publications=publications)
+    need(all(matches_backup(p) for p in old), 'Restored sources did not verify.')
     need(auto_state() == record['auto'], 'Automatic inclusion changed during rollback.')
     record['state'] = 'rolled-back'
     write_record(path, record)
@@ -629,7 +702,7 @@ def sync_source_directories(data):
 
 def apply(path=None):
     need(os.geteuid() == 0, 'Run with sudo in the intended dom0.')
-    with core.acquired_locks():
+    with core.acquired_locks(), ApplyPublications() as publications:
         active = check_pending(durable=True)
         idle()
         profile, exitrd, identifiers, old, new, modes, auto = snapshot()
@@ -669,14 +742,14 @@ def apply(path=None):
             record['state'] = 'applying'
             write_record(path, record)
             for p in gate_paths():
-                replace_file(p, GATE, modes[p], expected=old[p], backup=path)
+                replace_file(p, GATE, modes[p], expected=old[p], backup=path, publications=publications)
             idle()  # All new CLI/build entrants now meet a gate.
             for p in ordered(new):
                 if p == gate_paths()[1]:
                     sync_source_directories(new)
                 expected = GATE if p in gate_paths() else old[p]
                 if expected != new[p]:
-                    replace_file(p, new[p], modes[p], expected=expected, backup=path)
+                    replace_file(p, new[p], modes[p], expected=expected, backup=path, publications=publications)
             need(core.host_check() == 'reviewed-r6-hardened', 'The updated profile was not recognized.')
             check_exitrd_inventory()
             need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == modes[p]
@@ -689,11 +762,12 @@ def apply(path=None):
             raise
         except (Exception, KeyboardInterrupt) as migration_error:
             try:
-                restore(path)
+                restore(path, publications=publications)
             except (Exception, KeyboardInterrupt):
                 reason = str(migration_error) or type(migration_error).__name__
                 print(f'Migration failed: {reason}', file=sys.stderr)
-                print('Automatic rollback failed. Retry with the recorded recovery command.', file=sys.stderr)
+                print('Automatic rollback failed. Preserve and reconcile any reported source conflict '
+                      'before using the recorded recovery command.', file=sys.stderr)
                 raise
             raise
         print('CODE_UPDATE_VERIFIED; automatic inclusion preserved; no image built or activated.')

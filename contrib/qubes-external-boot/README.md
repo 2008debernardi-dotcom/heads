@@ -93,9 +93,17 @@ discarding a file still open for writing. Before changing source files, the
 updater tests both the exchange and the lease on the staging filesystems.
 If an editor saves during replacement, the
 updater can leave the new file at the live path and the displaced edit at
-the reported private path. Save the conflicting versions, reconcile the live
-file with a recognized version, then retry with this updater and the recorded
-backup. An older updater cannot reconcile an interrupted exchange.
+the reported private path. Once the other writer has finished, move that
+retained file out of the private staging directory to a safe location. Save
+any separate edits at the live path, reconcile the live file with a recognized
+version, then retry with this updater and the recorded backup. An older updater
+cannot reconcile an interrupted exchange.
+
+If an update fails, its automatic rollback tracks which files that run actually
+replaced. If another writer installs a copy of the proposed code, rollback can
+stop and report the conflict even when the bytes match. A later manual rollback
+uses the versions recorded in the journal. Save any live changes you want to
+keep before retrying.
 
 The printed recovery command uses the absolute path of the running updater and
 the backup directory, with shell quoting for both paths.
@@ -109,10 +117,11 @@ prevent the older updater from restoring it. Keep the saved executable for
 layouts that require its original staging behavior, described below.
 
 The updater recognizes the complete published R6 inventory separately from the
-new `reviewed-r6-hardened` profile. A completed backup from that earlier R6
-delivery can be retained during the upgrade. Use the newest updater to roll back
-the newer migration first, then the earlier backup if needed. It understands both
-journals; pending migrations must be recovered first. A record still in `prepared`
+`reviewed-r6-hardened` profile. For an installation from commit `8fffd249`,
+`check` reports `published-r36` for the installed R36 maintenance tools and exitrd when both match.
+Keep the existing backups during the upgrade. Use the newest updater to roll
+back the migrations in reverse order. Pending migrations must be recovered
+first. A record still in `prepared`
 state never authorized source writes: rollback durably cancels it and reports
 `CODE_UPDATE_CANCELLED` (or `CODE_ALREADY_CANCELLED` on retry), preserving any
 later source or configuration changes. This is cancellation, not source restoration.
@@ -217,7 +226,10 @@ Keep that mount in place until the build finishes.
 Direct dracut builds retain an open reference to the verified BOOT directory
 through the final write. After acquiring the maintenance lock, a direct build
 requires `--force` to replace an existing BOOT image or the named candidate
-in maintenance RAM. `datashur-maint candidate` supplies this flag.
+in maintenance RAM. `datashur-maint candidate` supplies this flag. Before
+rebuilding, it checks that an existing RAM candidate belongs to root, has a
+single link and grants no permissions to group or others. If it refuses the
+file, it leaves the previous candidate and its checksum receipt in place.
 The installed dracut configuration preserves an explicit output name before
 dracut resolves links. A BOOT image symlink is rejected even when it points
 at a valid candidate in RAM. An explicit build to that RAM path still works.

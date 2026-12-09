@@ -183,13 +183,17 @@ case "${1:-}" in
         if ! ds_plain_entry "$TMPDIR" -d || [[ $(stat -c '%u:%a' -- "$TMPDIR") != "$EUID:700" ]]; then
             ds_error 'Build scratch must be a private root-owned directory on the maintenance RAM mount.'; exit 1
         fi
-        ds_tmp_output_mount "$DS_RAM/prova-$ds_k.img" TARGET "$DS_RAM" || {
+        ds_candidate="$DS_RAM/prova-$ds_k.img"
+        ds_tmp_output_mount "$ds_candidate" TARGET "$DS_RAM" || {
             ds_error 'Invalid RAM candidate path: refusing to run dracut.'; exit 1;
         }
+        if [[ -e $ds_candidate ]] && ! ds_existing_image_private "$ds_candidate"; then
+            ds_error 'Existing RAM candidate must be a private root-owned file with a single link.'; exit 1
+        fi
         rm -f -- "$DS_RAM/verified-$ds_k.sha256"
-        dracut --force --fstab --no-uefi --force-add v56-exitrd --tmpdir "$TMPDIR" "$DS_RAM/prova-$ds_k.img" "$ds_k"
+        dracut --force --fstab --no-uefi --force-add v56-exitrd --tmpdir "$TMPDIR" "$ds_candidate" "$ds_k"
         verify_image "$ds_k"
-        sha256sum "$DS_RAM/prova-$ds_k.img" > "$DS_RAM/verified-$ds_k.sha256"
+        sha256sum "$ds_candidate" > "$DS_RAM/verified-$ds_k.sha256"
         printf 'CANDIDATE_VERIFIED_IN_RAM\n'
         ;;
     activate)

@@ -75,8 +75,9 @@ def trusted_file(path, limit=MAX_MEMBER, *, no_symlink=False):
     if not path.is_absolute() or '..' in path.parts:
         raise VerifyError('Invalid installed source path')
     resolved = path.resolve(strict=True)
+    target = resolved.lstat()
     for candidate in set((path, resolved, *path.parents, *resolved.parents)):
-        info = candidate.lstat()
+        info = target if candidate == resolved else candidate.lstat()
         if info.st_uid != 0:
             raise VerifyError('Installed source is not controlled by root')
         if stat.S_ISLNK(info.st_mode):
@@ -93,6 +94,9 @@ def trusted_file(path, limit=MAX_MEMBER, *, no_symlink=False):
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
             raise VerifyError('Invalid installed source type or size')
+        # Match the checked inode, including its owner and permissions, before reading.
+        if identity(before) != identity(target):
+            raise VerifyError('Installed source changed before reading')
         data = stream.read(limit + 1)
         if len(data) > limit or identity(before) != identity(os.fstat(stream.fileno())):
             raise VerifyError('Installed source changed while reading')

@@ -5,7 +5,7 @@ No activate/enable/finish/reboot action. The existing datAshur files stay exact.
 Release generation embeds reviewed sources and complete known baseline profiles.
 The check action reads state only; existing components are never upgraded in place.
 """
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 import ctypes
 import fcntl
 import hashlib
@@ -138,7 +138,7 @@ def targets():
 
 
 @contextmanager
-def deferred_spawn_signals():
+def deferred_spawn_signals(*, preserve_error=False):
     """Queue handled signals until explicitly dispatched or the scope ends.
 
     These CLI programs spawn on the main thread. Temporary Python handlers do
@@ -153,14 +153,7 @@ def deferred_spawn_signals():
         while pending:
             signum, frame = pending.pop(0)
             saved[signum](signum, frame)
-    try:
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            handler = signal.getsignal(signum)
-            if callable(handler):
-                saved[signum] = handler
-                signal.signal(signum, defer)
-        yield dispatch_pending
-    finally:
+    def restore():
         # Child acquisition or cleanup has finished. Block only while restoring
         # every handler so a signal cannot interrupt restoration halfway through.
         # This mask is never active during Popen or inherited by its child.
@@ -170,8 +163,26 @@ def deferred_spawn_signals():
                 signal.signal(signum, handler)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        for signum, frame in pending:
-            saved[signum](signum, frame)
+        dispatch_pending()
+
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(signum)
+            if callable(handler):
+                saved[signum] = handler
+                signal.signal(signum, defer)
+        yield dispatch_pending
+    except BaseException:
+        # A candidate keeps its original build error through scratch cleanup.
+        # Other callers deliver a fresh cancellation even during error recovery.
+        try:
+            restore()
+        except KeyboardInterrupt:
+            if not preserve_error:
+                raise
+        raise
+    else:
+        restore()
 
 
 def wait_for_exit(process, timeout, check_signals=None, *, deadline=None):
@@ -733,7 +744,7 @@ def wait_for_build_group(proc):
         time.sleep(min(.05, remaining))
 
 
-def guarded(argv, log, *, maintenance_lock_fd=None):
+def guarded(argv, log, *, maintenance_lock_fd=None, check_signals=None):
     """Keep dracut diagnostics only in the existing protected maintenance RAM."""
     proc = None
     stopped = False
@@ -743,7 +754,8 @@ def guarded(argv, log, *, maintenance_lock_fd=None):
             inherited = () if maintenance_lock_fd is None else (maintenance_lock_fd,)
             # Keep handled signals queued throughout ownership and cleanup, just as
             # query does. The log is a regular file, so no pipe capture is needed.
-            with deferred_spawn_signals() as check_signals:
+            scope = deferred_spawn_signals() if check_signals is None else nullcontext(check_signals)
+            with scope as check_signals:
                 try:
                     proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
                                             stdout=stream, stderr=subprocess.STDOUT, start_new_session=True,
@@ -986,16 +998,15 @@ def build_trial_image(kernel, maintenance_lock_fd, pin_output):
             raise IntegrationError(f'Earlier material exists: {path}. Refusing to overwrite it.')
     log = RAM / f'exitrd-build-{kernel}-{uuid.uuid4().hex}.log'
     print('BUILDING_EXITRD_CANDIDATE_IN_RAM', flush=True)
-    # Keep both dracut and the module's builder separate from prior material.
-    # Explicit ownership: no finalizer may delete a workspace while the build
-    # could still be using it.
-    scratch = Path(tempfile.mkdtemp(prefix='exitrd-scratch-', dir=RAM / 'tmp'))
-    stage = scratch / image.name
-    legacy_claim = scratch / 'legacy-output'
+    # Keep one signal queue from scratch allocation through final cleanup.
+    # The builder dispatches it during its normal wait, while acquisition,
+    # termination, publication and scratch removal keep ownership intact.
+    with deferred_spawn_signals(preserve_error=True) as check_signals:
+        scratch = Path(tempfile.mkdtemp(prefix='exitrd-scratch-', dir=RAM / 'tmp'))
+        stage = scratch / image.name
+        legacy_claim = scratch / 'legacy-output'
 
-    def cleanup(*, failed):
-        # Defer cleanup signals only after guarded has released the build.
-        with deferred_spawn_signals():
+        def cleanup(*, failed):
             try:
                 if failed and owns_legacy_output(legacy_claim, image):
                     image.unlink()
@@ -1006,39 +1017,39 @@ def build_trial_image(kernel, maintenance_lock_fd, pin_output):
             finally:
                 shutil.rmtree(scratch)
 
-    try:
-        guarded(['/bin/bash', '-c', BUILD, 'exitrd-candidate', kernel, str(scratch)], log,
-                maintenance_lock_fd=maintenance_lock_fd)
-        source = legacy_claim if legacy_claim.exists() else stage
-        # Pin the built inode through publication, cleanup and verification.
-        built_image_fd = pin_output(source)
-        if source == stage:
-            rename_no_replace(stage, image)
-        elif not still_owns_image(built_image_fd, image):
-            raise IntegrationError('Legacy candidate identity changed; refusing publication.')
-        else:
-            # Standalone verify requires one link, even if scratch cleanup fails.
-            legacy_claim.unlink()
-    except BuildNotStopped as error:
-        raise BuildNotStopped(f'{error} Trial workspace retained at {scratch}; build log: {log}.') from error
-    except BaseException:
         try:
-            cleanup(failed=True)
-        except BaseException as error:
-            # A late cancellation must not replace the original build error.
-            if not isinstance(error, KeyboardInterrupt):
-                print(f'Exitrd cleanup reported: {error}', file=sys.stderr)
-        raise
-    else:
-        cleanup(failed=False)
+            guarded(['/bin/bash', '-c', BUILD, 'exitrd-candidate', kernel, str(scratch)], log,
+                    maintenance_lock_fd=maintenance_lock_fd, check_signals=check_signals)
+            check_signals()
+            source = legacy_claim if legacy_claim.exists() else stage
+            # Pin the built inode through publication, cleanup and verification.
+            built_image_fd = pin_output(source)
+            if source == stage:
+                rename_no_replace(stage, image)
+            elif not still_owns_image(built_image_fd, image):
+                raise IntegrationError('Legacy candidate identity changed; refusing publication.')
+            else:
+                # Standalone verify requires one link, even if scratch cleanup fails.
+                legacy_claim.unlink()
+        except BuildNotStopped as error:
+            raise BuildNotStopped(f'{error} Trial workspace retained at {scratch}; build log: {log}.') from error
+        except BaseException:
+            try:
+                cleanup(failed=True)
+            except BaseException as error:
+                # A late cancellation must not replace the original build error.
+                if not isinstance(error, KeyboardInterrupt):
+                    print(f'Exitrd cleanup reported: {error}', file=sys.stderr)
+            raise
+        else:
+            cleanup(failed=False)
 
 
 def candidate(kernel, *, maintenance_lock_fd=None):
     fd = None
     def pin_output(path):
         nonlocal fd
-        with deferred_spawn_signals():
-            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
         return fd
 
     try:
