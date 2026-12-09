@@ -946,15 +946,25 @@ test_generic() {
 	TEST_MOUNT_STATUS=1
 	if mount_boot; then return 1; fi
 	events_are $'usb\nstorage\nmount\nrecovery\n'
-	: > "$TEST_EVENTS"
-	TEST_STORAGE_FAIL=y
-	# The real recovery path never returns to mount_boot. Match that property
-	# so this check proves that module failure cannot continue to mounting.
+}
+test_generic_mount_after_usb_failure() {
+	export CONFIG_BOOT_USB_STORAGE=y
+	load_functions
+	. "$WORK/generic-function.sh"
+	# A plain failure also needs a warning from the text boot path.
+	enable_usb_storage() { event storage; return 1; }
+	mount() { event "mount $*"; return "$TEST_MOUNT_STATUS"; }
 	recovery() { event recovery; exit 73; }
-	local rc
+	local rc=0 expected=$'usb\nstorage\nwarning\n'"mount -o ro $TEST_FS/boot"$'\n'
+	(mount_boot) || rc=$?
+	events_are "$expected"
+	[[ $rc == 0 ]]
+
+	: > "$TEST_EVENTS"
+	TEST_MOUNT_STATUS=1
 	if (mount_boot); then return 1; else rc=$?; fi
+	events_are "$expected"$'recovery\n'
 	[[ $rc == 73 ]]
-	events_are $'usb\nstorage\nwarning\nrecovery\n'
 }
 test_generic_late_configured_device() {
 	export CONFIG_BOOT_USB_STORAGE=y TEST_REAL_MODULES=y _USB_ENABLED=y
@@ -1104,7 +1114,7 @@ for test in test_optional_load_never_prompts test_seal_after_failed_discovery te
 	test_configured_usb_precedes_ready_internal_disk test_internal_boot_after_configured_usb_timeout \
 	test_normal_boot_finds_internal_disk_after_usb_failure \
 	test_detect_default test_detect_missing test_detect_load_failure test_signing_requires_detected_boot test_controller_failure \
-	test_selector test_selector_default test_selector_failure test_generic test_generic_late_configured_device test_generic_usb_disabled \
+	test_selector test_selector_default test_selector_failure test_generic test_generic_mount_after_usb_failure test_generic_late_configured_device test_generic_usb_disabled \
 	test_toggle_cancel test_toggle_on_off test_toggle_persistence test_pcr5_policy; do
 	reset_fixture
 	# An independent shell keeps set -e effective inside the test. Running a

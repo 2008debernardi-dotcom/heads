@@ -13,7 +13,7 @@ mkdir -p "$TEST_FS"/{etc,tmp,boot,dev,proc,sys,lib/modules,bin} "$WORK/bin"
 touch "$TEST_FS/lib/modules/usb-storage.ko"
 
 fixture_copy() {
-	sed -E "s#/(etc|tmp|boot|dev|proc|sys|lib|bin)/#$TEST_FS/\1/#g; s#/boot([\" \t;]|$)#$TEST_FS/boot\1#g" "$1" > "$2"
+	sed -E "s#/(etc|tmp|boot|dev|proc|sys|lib|bin|\.gnupg)/#$TEST_FS/\1/#g; s#/boot([\" \t;]|$)#$TEST_FS/boot\1#g" "$1" > "$2"
 }
 fixture_copy "$REPO/initrd/etc/functions.sh" "$TEST_FS/etc/functions.sh"
 fixture_copy "$REPO/initrd/bin/gui-init.sh" "$WORK/gui-init.sh"
@@ -226,6 +226,81 @@ for test in test_enable test_disable test_child_failure_after_change test_child_
 			FAIL=$((FAIL + 1))
 		fi
 	done
+done
+
+# Exercise the real reset menu and disk discovery. Record destructive commands
+# and emulate only the device probe, mounts and firmware operations.
+cat >> "$TEST_FS/etc/gui_functions.sh" <<'STUBS'
+enable_usb_storage() { printf 'storage failed\n' >> "$TEST_EVENTS"; return 1; }
+# Discovery starts with no mount and must tolerate the failed initial unmount.
+umount() { printf 'umount\n' >> "$TEST_EVENTS"; return 1; }
+fdisk() { printf 'Disk %s/dev/internal: 1 GB\n' "$TEST_FS"; }
+device_has_partitions() { return 1; }
+mount_possible_boot_device() {
+	[[ $1 == "$TEST_FS/dev/internal" && -e $1 ]] || return 1
+	printf 'mounted internal\n' >> "$TEST_EVENTS"
+}
+mount() {
+	[[ $1 == -o && $3 == "$TEST_FS/boot" ]] || return 1
+	printf '%s\n' "$2" >> "$TEST_EVENTS"
+	[[ $2 != remount,rw || $TEST_RESET_CASE != readonly ]]
+}
+rm() {
+	case "$2" in
+	"$TEST_FS/.gnupg/session-key") printf 'clear key\n' >> "$TEST_EVENTS" ;;
+	"$TEST_FS/boot/kexec.sig") printf 'clear signature\n' >> "$TEST_EVENTS" ;;
+	*) printf 'Unexpected reset deletion: %s\n' "$*" >&2; exit 99 ;;
+	esac
+}
+cbfs.sh() {
+	case $3 in
+	-l) printf 'heads/user\n' ;;
+	-d) printf 'clear ROM entry %s\n' "$4" >> "$TEST_EVENTS" ;;
+	*) return 1 ;;
+	esac
+}
+STUBS
+cat > "$TEST_FS/bin/flash.sh" <<'STUB'
+#!/bin/sh
+case "$1" in
+-r) printf 'fixture ROM\n' > "$2" ;;
+-c) printf 'flash\n' >> "$TEST_EVENTS" ;;
+*) exit 1 ;;
+esac
+STUB
+for operation in tpm-reset reboot; do
+	printf '#!/bin/sh\necho %s >> "$TEST_EVENTS"\n' "$operation" > "$TEST_FS/bin/$operation.sh"
+done
+chmod +x "$TEST_FS/bin/"*.sh
+mkdir -p "$TEST_FS/.gnupg"
+touch "$TEST_FS/.gnupg/session-key" "$TEST_FS/boot/kexec.sig"
+for TEST_RESET_CASE in missing readonly internal; do
+	export TEST_RESET_CASE TEST_MENU_CHOICES=x TEST_CANCEL=0
+	: > "$TEST_FS/proc/mounts"
+	: > "$TEST_EVENTS"
+	usb=y
+	if [[ $TEST_RESET_CASE != missing ]]; then touch "$TEST_FS/dev/internal"; fi
+	if [[ $TEST_RESET_CASE == readonly ]]; then usb=n; fi
+	printf 'export CONFIG_BOOT_DEV="%s/dev/disconnected"\nexport CONFIG_BOOT_USB_STORAGE=%s\nexport CONFIG_TPM=y\n' \
+		"$TEST_FS" "$usb" > "$TEST_FS/tmp/config"
+	status=0
+	bash "$WORK/config-gui.sh" r || status=$?
+	case $TEST_RESET_CASE in
+	missing) expected_status=1; expected=$'usb\nstorage failed\numount' ;;
+	readonly) expected_status=1; expected=$'umount\nmounted internal\nremount,rw' ;;
+	internal)
+		expected_status=0
+		expected=$'usb\nstorage failed\numount\nmounted internal\nremount,rw\nclear signature\nremount,ro\nclear key\nclear ROM entry heads/user\nflash\ntpm-reset\nreboot'
+		;;
+	esac
+	if [[ $status == "$expected_status" ]] && diff -u <(printf '%s\n' "$expected") "$TEST_EVENTS"; then
+		printf 'PASS reset %s\n' "$TEST_RESET_CASE"
+		PASS=$((PASS + 1))
+	else
+		printf 'FAIL reset %s (status %s, expected %s)\n' "$TEST_RESET_CASE" "$status" "$expected_status"
+		cat "$TEST_EVENTS"
+		FAIL=$((FAIL + 1))
+	fi
 done
 printf '\n%d passed; %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" == 0 ]]

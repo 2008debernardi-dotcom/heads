@@ -204,14 +204,14 @@ while true; do
                   \nand reflash your BIOS with the cleaned configuration.
                   \n\nDo you want to proceed?" 0 80); then
 			read_rom /tmp/config-gui.rom
-			# clear local keyring
-			rm -rf /.gnupg/* || true
-
-			# clear /boot signatures/checksums
-			detect_boot_device
+			# An internal /boot can still be reset if optional USB setup fails.
+			detect_boot_device --normal-boot || exit 1
 			mount -o remount,rw /boot
 			rm -f /boot/kexec* || true
 			mount -o remount,ro /boot
+
+			# Keep the session keyring until /boot is back in read-only mode.
+			rm -rf /.gnupg/* || true
 
 			# clear GPG keys and user settings
 			for i in $(cbfs.sh -o /tmp/config-gui.rom -l | grep -e "heads/"); do

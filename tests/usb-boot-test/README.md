@@ -59,8 +59,8 @@ The cases check:
   and BLS entries with and without an installed `/boot` prefix. A fatal
   signature verification error exercises the read-only cleanup of the pinned mount.
 * Device selection stops before scanning when initialization fails.
-* The generic boot path retains its recovery behavior on mount failure and
-  reaches recovery without attempting a mount when USB initialization fails.
+* If optional USB initialization fails, the generic boot path warns and still
+  tries to mount the configured `/boot` read-only. A mount failure enters recovery.
   With the storage module already loaded, it waits for the configured device.
   Disabling the option skips USB setup and proceeds directly to the mount.
 * Cancelling the configuration prompt changes nothing. Enabling and disabling

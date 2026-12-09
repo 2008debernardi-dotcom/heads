@@ -53,8 +53,6 @@ reboots. Boards can also set `CONFIG_BOOT_USB_STORAGE=y` as a build-time default
 The option uses the existing USB controller and storage loaders. It does not
 enable USB keyboards or select the separate live USB/ISO boot path. Successful
 loading continues through normal boot verification and TPM unsealing.
-Existing error handling still applies; the generic console boot script enters
-recovery if loading the drivers fails.
 It does enable USB storage probing and filesystem parsing during Heads boot,
 so leave it disabled if `/boot` does not need USB storage.
 
@@ -68,8 +66,10 @@ partitions that appear later. If loading the optional USB drivers fails,
 the GUIs report the failure and scan the available disks without waiting for
 keyboard input or polling USB.
 Later, **Show OS boot menu** in either GUI tries the selected
-partition immediately. The generic console script waits for its configured
-device before mounting it and enters recovery if the mount fails.
+partition immediately. The generic console script waits for the configured
+device when USB setup succeeds. If the optional drivers fail to load, it warns
+and still tries to mount the configured `/boot` read-only. It enters recovery
+if that mount fails.
 
 If your OS can start with the drive unplugged, you can also enable
 **pause to remove USB /boot before Xen** in the same menu. When `/boot` is
