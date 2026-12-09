@@ -189,12 +189,27 @@ test_disable() { run_case y n 0 0; }
 test_child_failure_after_change() { run_case y n 23 0; }
 test_child_failure_without_change() { run_case y y 23 1; }
 
+test_usb_removal_pause_menu() {
+	printf 'export CONFIG_BOOT_USB_STORAGE="y"\n' > "$TEST_FS/etc/config"
+	: > "$TEST_FS/etc/config.user"
+	cp "$TEST_FS/etc/config" "$TEST_FS/tmp/config"
+	export _HEADS_TEST=y TEST_MENU_CHOICES="p x" TEST_CHILD_STATUS=0 TEST_CANCEL=1
+	. "$WORK/$gui"
+	show_options_menu
+	[[ ${CONFIG_BOOT_USB_REMOVE_PAUSE:-n} == n ]]
+	export TEST_CANCEL=0
+	show_options_menu
+	[[ $CONFIG_BOOT_USB_REMOVE_PAUSE == y ]]
+	show_options_menu
+	[[ $CONFIG_BOOT_USB_REMOVE_PAUSE == n && $CONFIG_BOOT_USB_STORAGE == y ]]
+}
+
 PASS=0
 FAIL=0
 for test in test_enable test_disable test_child_failure_after_change test_child_failure_without_change \
 	test_discovered_boot_survives_menu test_selected_boot_replaces_discovered test_reselected_saved_boot_becomes_active \
 	test_reselection_survives_later_mount_failure test_failed_first_selection_keeps_discovered \
-	test_quoted_saved_boot_survives_unchanged_menu test_boot_error_menu_keeps_last_successful_selection; do
+	test_quoted_saved_boot_survives_unchanged_menu test_boot_error_menu_keeps_last_successful_selection test_usb_removal_pause_menu; do
 	export -f "$test" run_case check_boot_selection
 	for gui in gui-init.sh gui-init-basic.sh; do
 		case $gui in

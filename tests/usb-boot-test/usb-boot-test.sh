@@ -35,6 +35,7 @@ checked_slice() {
 }
 fixture_copy "$REPO/initrd/etc/functions.sh" "$TEST_FS/etc/functions.sh"
 fixture_copy "$REPO/initrd/bin/config-gui.sh" "$WORK/config-gui.sh"
+fixture_copy "$REPO/initrd/bin/kexec-boot.sh" "$WORK/kexec-boot.sh"
 fixture_copy "$REPO/initrd/sbin/insmod.sh" "$WORK/insmod.sh"
 
 # generic-init and kexec-seal-key have no source guard. Extract only the named
@@ -99,7 +100,11 @@ else
 fi
 recovery() { event recovery; return 1; }
 mount() { event mount; return "${TEST_MOUNT_STATUS:-0}"; }
-umount() { event umount; }
+umount() {
+	event umount
+	[[ -z ${HANDOFF_BOOT:-} || $1 == "$HANDOFF_BOOT" ]] || return 1
+	return "${TEST_UMOUNT_STATUS:-0}"
+}
 fdisk() { event scan; [[ ${TEST_DISK_PRESENT:-n} != y ]] || printf 'Disk %s/dev/target: 1 GB\n' "$TEST_FS"; }
 device_has_partitions() { return 1; }
 if [[ ${TEST_REAL_PROBE:-n} != y ]]; then
@@ -981,6 +986,59 @@ test_toggle_on_off() {
 	bash "$WORK/config-gui.sh" S
 	events_are $'set CONFIG_BOOT_USB_STORAGE n\n'
 }
+test_usb_removal_pause() {
+	local scenario=$1 expected=$2 expected_status=${3:-0} rc=0 input='\n'
+	local device="$TEST_FS/sys/devices/pci0000:00/usb2/2-1/block/sdb/sdb3"
+	export CONFIG_TPM=y CONFIG_BRAND_NAME=Test CONFIG_BOOT_USB_STORAGE=y CONFIG_BOOT_USB_REMOVE_PAUSE=y
+	export HEADS_TTY=/dev/tty HANDOFF_BOOT="$TEST_FS/boot"
+	export HANDOFF_ENTRY='Qubes|xen|kernel /xen|module /vmlinuz root=test|module /initrd.img'
+	export PATH="$WORK/handoff-bin:$PATH"
+	local -a flags=()
+	mkdir -p "$WORK/handoff-bin" "$TEST_FS/sys/dev/block" "$TEST_FS/proc/self"
+	# Record every kexec command, including the final exec. Never call host kexec.
+	cat > "$WORK/handoff-bin/kexec" <<'STUB'
+#!/bin/sh
+printf 'kexec %s\n' "$1" >> "$TEST_EVENTS"
+case "$1" in
+-l) exit "${TEST_LOAD_STATUS:-0}" ;;
+-u|-e) exit 0 ;;
+*) exit 99 ;;
+esac
+STUB
+	chmod +x "$WORK/handoff-bin/kexec"
+	case "$scenario" in
+	internal) device="$TEST_FS/sys/devices/pci0000:00/nvme/nvme0n1p3" ;;
+	disabled) unset CONFIG_BOOT_USB_REMOVE_PAUSE ;;
+	storage-off) CONFIG_BOOT_USB_STORAGE=n ;;
+	non-xen) HANDOFF_ENTRY='memtest|elf|kernel /vmlinuz' ;;
+	dry-run) flags=(-i) ;;
+	load-failed) export TEST_LOAD_STATUS=1 ;;
+	unmount-failed) export TEST_UMOUNT_STATUS=1 ;;
+	eof) input='\004' ;;
+	esac
+	mkdir -p "$device"
+	ln -sfn "$device" "$TEST_FS/sys/dev/block/8:3"
+	touch "$HANDOFF_BOOT/"{xen,vmlinuz,initrd.img}
+	printf '10 1 8:3 / %s ro - ext4 /dev/sdb3 ro\n' "$HANDOFF_BOOT" > "$TEST_FS/proc/self/mountinfo"
+	if [[ $scenario == unknown || $scenario == dry-run ]]; then : > "$TEST_FS/proc/self/mountinfo"; fi
+	# Use a real terminal for confirmation. Ctrl-D gives read an EOF.
+	if [[ $scenario == usb || $scenario == eof ]]; then
+		printf '%b' "$input" | timeout 10s script -qec \
+			'bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY"' /dev/null > "$WORK/console" || rc=$?
+	else
+		HEADS_TTY=/dev/null bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY" "${flags[@]}" > "$WORK/console" || rc=$?
+	fi
+	[[ $rc == "$expected_status" ]]
+	events_are "$expected"
+	if [[ $scenario == dry-run ]]; then
+		grep -Fxq "$HANDOFF_BOOT/initrd.img" "$WORK/console"
+	fi
+	if [[ $scenario == usb || $scenario == eof ]]; then
+		grep -Fq 'Remove the USB boot drive' "$WORK/console"
+	else
+		! grep -Fq 'Remove the USB boot drive' "$WORK/console"
+	fi
+}
 test_toggle_persistence() {
 	export TEST_REAL_CONFIG=y
 	printf 'export CONFIG_BOOT_USB_STORAGE="n"\nexport TEST_UNRELATED="retained"\n' >> "$TEST_FS/etc/config"
@@ -1057,6 +1115,28 @@ for test in test_optional_load_never_prompts test_seal_after_failed_discovery te
 		PASS=$((PASS + 1))
 	else
 		printf 'FAIL %s\n' "$test"
+		cat "$WORK/result"
+		FAIL=$((FAIL + 1))
+	fi
+done
+export -f test_usb_removal_pause events_are
+loaded=$'kexec -l\ntpm kexec_finalize\n'
+for scenario in usb internal disabled storage-off non-xen dry-run unknown load-failed unmount-failed eof; do
+	reset_fixture
+	expected_status=0
+	case $scenario in
+	usb) expected="$loaded"$'umount\nkexec -e\n' ;;
+	internal|disabled|storage-off|non-xen) expected="$loaded"$'kexec -e\n' ;;
+	dry-run) expected='' ;;
+	unknown) expected=$'fatal\n'; expected_status=71 ;;
+	load-failed) expected=$'kexec -l\nfatal\n'; expected_status=71 ;;
+	unmount-failed|eof) expected="$loaded"$'umount\nkexec -u\nfatal\n'; expected_status=71 ;;
+	esac
+	if bash -e -o pipefail -c 'test_usb_removal_pause "$@"' _ "$scenario" "$expected" "$expected_status" > "$WORK/result" 2>&1; then
+		printf 'PASS removal pause: %s\n' "$scenario"
+		PASS=$((PASS + 1))
+	else
+		printf 'FAIL removal pause: %s\n' "$scenario"
 		cat "$WORK/result"
 		FAIL=$((FAIL + 1))
 	fi

@@ -24,6 +24,7 @@ Setting any of these at build time sets the default setting.
 | CONFIG_BASIC_NO_AUTOMATIC_DEFAULT | In Basic mode: By default, Basic mode detects the default boot option during boot, so it does not need to be updated when the OS boot options change.  Enabling this setting uses a manually-specified boot option instead. |
 | CONFIG_BASIC_USB_AUTOBOOT | In Basic mode: Causes Heads to boot to a bootable USB flash drive by default if inserted.  Allows headless systems to perform OS recovery using appropriate bootable images designed for network recovery. |
 | CONFIG_BOOT_USB_STORAGE | Load USB controllers and storage drivers before normal `/boot` discovery or selection. Disabled when unset or `n`. This is separate from Basic mode USB autoboot and the live USB/ISO boot path. |
+| CONFIG_BOOT_USB_REMOVE_PAUSE | On a Xen boot from USB, pause so you can unplug the drive before Xen starts. Requires `CONFIG_BOOT_USB_STORAGE=y`. Disabled by default. |
 
 :point_right: TODO: document these:
 
@@ -69,6 +70,13 @@ keyboard input or polling USB.
 Later, **Show OS boot menu** in either GUI tries the selected
 partition immediately. The generic console script waits for its configured
 device before mounting it and enters recovery if the mount fails.
+
+If your OS can start with the drive unplugged, you can also enable
+**pause to remove USB /boot before Xen** in the same menu. When `/boot` is
+mounted directly from a USB drive, Heads loads Xen, the kernel and the initramfs
+into memory, then unmounts `/boot`. At the prompt, unplug the drive and press
+Enter to start Xen. If the unmount fails, Heads stops and asks you to leave the
+drive connected. An internal `/boot` starts Xen without the prompt.
 
 When you start an OEM reset with USB storage enabled and a `/boot` device
 configured, Heads checks that partition for existing trust metadata before

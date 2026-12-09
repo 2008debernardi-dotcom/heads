@@ -86,6 +86,12 @@ while true; do
 			)
 		fi
 
+		if [[ ${CONFIG_BOOT_USB_STORAGE:-n} == y ]]; then
+			dynamic_config_options+=(
+				'p' " $(get_config_display_action "$CONFIG_BOOT_USB_REMOVE_PAUSE") pause to remove USB /boot before Xen"
+			)
+		fi
+
 		# Add keyboard keymap selection option only if loadkeys and keymaps exist
 		if [ -x /bin/loadkeys ] && [ -d /usr/lib/kbd/keymaps ]; then
 			dynamic_config_options+=(
@@ -550,6 +556,14 @@ while true; do
 				whiptail_type $BG_COLOR_MAIN_MENU --title 'Config change successful' \
 					--msgbox "USB storage for /boot disabled.\nSave the current configuration and reboot for this change to take\nfull effect. You may need to reseal the TPM secrets afterwards." 0 80
 			fi
+		fi
+		;;
+	"p")
+		if [[ ${CONFIG_BOOT_USB_REMOVE_PAUSE:-n} == y ]]; then
+			set_user_config CONFIG_BOOT_USB_REMOVE_PAUSE n
+		elif whiptail --title 'Pause before starting Xen?' \
+			--yesno "After loading Xen, the kernel and initramfs, unmount USB /boot and wait for Enter so you can remove the drive.\n\nEnable this only if the running OS can start without the USB drive." 0 75; then
+			set_user_config CONFIG_BOOT_USB_REMOVE_PAUSE y
 		fi
 		;;
 	"K")
