@@ -13,19 +13,53 @@ namespace private. No host mounts, devices, real initramfs, volumes or shutdown
 programs are touched. They do not establish V56 boot/shutdown or memory erasure.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 
 HOOK = Path(__file__).resolve().parents[1] / "stage-exitrd.sh"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def run_hook_fixture(command, *, env, timeout, script=None):
+    process = subprocess.Popen(
+        command, env=env, start_new_session=True, text=True,
+        stdin=subprocess.PIPE if script is not None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = process.communicate(script, timeout=timeout)
+    except BaseException:
+        if process.returncode is None:
+            try:
+                # Only signal a group whose leader is still our waitable child.
+                os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ChildProcessError, ProcessLookupError):
+                pass
+        try:
+            process.communicate(timeout=5)
+        finally:
+            process.wait(timeout=5)
+        raise
+    finally:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def rewritten_hook(root, mock=False, unprivileged=False):
@@ -274,10 +308,10 @@ printf 'CALLER_BEFORE:%s\n' "$-"
 . "$1"
 printf 'CALLER_CONTINUED:%s:%s\n' "$-" "$(umask)"
 """
-        result = subprocess.run(
+        result = run_hook_fixture(
             ["/bin/bash", "-c", caller, "inert-hook-test", str(copy)],
             env={**os.environ, "CASE": case, "FIXTURE": str(root), "RUN_PROPAGATION": propagation},
-            capture_output=True, text=True, timeout=15,
+            timeout=15,
         )
         calls_path = root / "calls.jsonl"
         calls = [json.loads(line) for line in calls_path.read_text().splitlines()] if calls_path.exists() else []
@@ -289,6 +323,42 @@ printf 'CALLER_CONTINUED:%s:%s\n' "$-" "$(umask)"
         self.assertIn("CALLER_CONTINUED:" + before[1] + ":0022", result.stdout.splitlines())
         self.assertTrue(result.stdout.endswith("CALLER_TRAP\n"), result.stdout)
         return root, result, calls
+
+    def test_timeout_stops_worker_before_fixture_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = ('import fcntl, sys\n'
+                      'from pathlib import Path\n'
+                      'root = Path(sys.argv[1])\n'
+                      'with (root / "held").open() as held, (root / "gate").open() as gate:\n'
+                      '    fcntl.flock(held, fcntl.LOCK_EX)\n'
+                      '    (root / "started").touch()\n'
+                      '    fcntl.flock(gate, fcntl.LOCK_SH)\n')
+            hook = root / 'hook.sh'
+            hook.write_text(shlex.join([sys.executable, '-I', '-c', worker, directory]) + ' &\nwait "$!"\n')
+            communicate = subprocess.Popen.communicate
+            first_call = True
+
+            def expire_after_worker_starts(process, input=None, timeout=None):
+                nonlocal first_call
+                if first_call:
+                    first_call = False
+                    deadline = time.monotonic() + 5
+                    while not (root / 'started').exists():
+                        if time.monotonic() >= deadline:
+                            self.fail('fixture worker did not acquire the test lock')
+                        time.sleep(.01)
+                    timeout = 0
+                return communicate(process, input, timeout)
+
+            # Closing the gate also releases the worker if the assertion fails.
+            with (root / 'gate').open('w') as gate, (root / 'held').open('w') as held:
+                fcntl.flock(gate, fcntl.LOCK_EX)
+                with mock.patch(__name__ + '.rewritten_hook', return_value=hook), \
+                        mock.patch.object(subprocess.Popen, 'communicate', expire_after_worker_starts), \
+                        self.assertRaises(subprocess.TimeoutExpired):
+                    self.run_hook()
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_publishes_complete_payload_under_shared_private_and_slave_run(self):
         for propagation in ("shared", "private", "slave", "shared,slave"):
@@ -854,9 +924,9 @@ printf 'ISOLATED_HOOK_OK:%s:%s\n' "$PROPAGATION" "$CORRUPT"
                    "REAL_CPIO": self.tools["cpio"],
                    "OUTER_MOUNT_NS": os.readlink("/proc/self/ns/mnt"),
                    "OUTER_USER_NS": os.readlink("/proc/self/ns/user")}
-            result = subprocess.run(
+            result = run_hook_fixture(
                 [self.tools["unshare"], "--user", "--map-root-user", "--mount", "--propagation", "private", "/bin/bash", "-s"],
-                env=env, input=script, capture_output=True, text=True, timeout=20,
+                env=env, script=script, timeout=20,
             )
             if fault:
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)

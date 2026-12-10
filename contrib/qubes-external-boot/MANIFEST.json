@@ -35,8 +35,8 @@
     },
     {
       "path": "exitrd-r6.py",
-      "bytes": 166133,
-      "sha256": "bf46ae9941ee5cba2dee62b272f8c0653663457efaad9c76abc2808f97e36aa7"
+      "bytes": 165546,
+      "sha256": "38f4b91686994ca4ca47a7ef9136491201b41c4e6e0268b3dfc37bca927c85ec"
     },
     {
       "path": "exitrd/98-v56-exitrd.conf",
@@ -70,8 +70,8 @@
     },
     {
       "path": "exitrd/tests/test_boot_hook.py",
-      "bytes": 50955,
-      "sha256": "796bf8172d0e367669b5036f42833324e6b141fb086199f6e7d811f0e0740c6b"
+      "bytes": 54049,
+      "sha256": "3c5f508af841f3f46367f99e63e260862d0e9ab1dfe6cca038f9ce88ecf86c68"
     },
     {
       "path": "exitrd/tests/test_candidate_verify.py",
@@ -100,13 +100,13 @@
     },
     {
       "path": "integrate.py",
-      "bytes": 51271,
-      "sha256": "a5ad90c2e0c454ede1900ceeaf442b6c47c8eb89e3864daab17a03d5c0981f4a"
+      "bytes": 50684,
+      "sha256": "c3176266637a58ab9805de2319979ffcb9b4bf2e6f479c4056856416c6e9cd37"
     },
     {
       "path": "local-update.py",
-      "bytes": 41806,
-      "sha256": "eb3eadd3546ccf97bf34b53168ae2c245517a9f59083a4f854d2f81968e1cad5"
+      "bytes": 42018,
+      "sha256": "40f4248fd0c69f6db500ed04f53b50f106fd7b007c769c10d6857dc7864f4944"
     },
     {
       "path": "make-delivery.py",
@@ -140,18 +140,18 @@
     },
     {
       "path": "tests/test_guarded_cleanup.py",
-      "bytes": 17701,
-      "sha256": "e25291b76a526f663e3d5f44d6bb2dbba81180f91e28a756335b6d68568f8e58"
+      "bytes": 17783,
+      "sha256": "69a5374acb4bbaaded104f526f881376a1721525d0e48cde0ef127495f2da2c8"
     },
     {
       "path": "tests/test_integration.py",
-      "bytes": 90137,
-      "sha256": "03f6209f0f76731de48c828e1804a78ac14c302b57e25045da81fa31faae84db"
+      "bytes": 94265,
+      "sha256": "b835eaf9d4d02f198dc7d4c9546704f6b4e8e6607ed27fa5145c013a5605507e"
     },
     {
       "path": "tests/test_local_update.py",
-      "bytes": 123410,
-      "sha256": "e1000786333785fca2d6e3c60f3cdecded586f24f25fc9e0596a4df907dd39b7"
+      "bytes": 125391,
+      "sha256": "c4f356c5c24df087ae6e65e501d3aa33dd3b1433c1749f0eb7fe26a8a6ccff30"
     },
     {
       "path": "tests/test_profiles.py",
@@ -165,8 +165,8 @@
     },
     {
       "path": "tests/test_query_cleanup.py",
-      "bytes": 42323,
-      "sha256": "c029f69fe354b2ab0b6c9ec65f5af9b6b9b4f083eed0a99e753982becad03ebb"
+      "bytes": 42704,
+      "sha256": "2c02532640427d86d60a2144e843c04fc1be6d064b5fce41cf057d3788a5e724"
     },
     {
       "path": "tests/test_sigchld.py",
@@ -175,8 +175,8 @@
     },
     {
       "path": "v56-maint-r6.py",
-      "bytes": 255752,
-      "sha256": "55e2ef66db0e71398ddc8dedc1a405162abc06267bed4e1b1a0f524c805f790e"
+      "bytes": 255353,
+      "sha256": "be2f0220a0b4d4489a66bda8d90c1d7a7fe3a95c7dd6534c30b79b19428fdb77"
     }
   ]
 }

@@ -44,6 +44,13 @@ def stop_owned_session(process):
     process.wait(timeout=5)
 
 
+def fixture_image_hash(digest=None):
+    def checked(path, kernel):
+        value = hashlib.sha256(path.read_bytes()).hexdigest() if digest is None else digest
+        return contextlib.nullcontext(value)
+    return mock.patch.object(M, 'checked_image_hash', side_effect=checked)
+
+
 class IntegrationFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='exitrd-integration-inert-')
@@ -961,9 +968,90 @@ class IntegrationTests(IntegrationFixture):
         self.stack.enter_context(mock.patch.object(M, 'maintenance_guard'))
         return result
 
+    def test_candidate_mount_rejected_before_hash_and_header(self):
+        image, receipt = M.kernel_paths('test')
+        (self.ram / 'tmp').mkdir(mode=0o700)
+        self.ram.chmod(0o700)
+        # Use the delivered verifier, redirecting only its fixed workspace to the fixture.
+        source = (BASE / 'exitrd/candidate-verify.py').read_text() + f'\nRAM = Path({str(self.ram)!r})\n'
+        self.stack.enter_context(mock.patch.dict(M.FILES, {'candidate-verify.py': source}))
+        report = self.setup_verification()
+        report['image_sha256'] = hashlib.sha256(b'candidate').hexdigest()
+        base_mount = f'10 1 0:9 / {self.ram} rw,nodev - tmpfs tmpfs rw,noswap\n'
+        file_mount = f'11 10 0:9 /other {image} rw,nodev - tmpfs tmpfs rw,noswap\n'
+        real_lstat, real_fstat = Path.lstat, os.fstat
+        real_read_text, real_read_bytes = Path.read_text, Path.read_bytes
+
+        def root_owned(info, ancestor=False):
+            values = list(info)
+            values[stat.ST_UID] = 0
+            if ancestor:
+                values[stat.ST_MODE] = stat.S_IFDIR | 0o755
+            return os.stat_result(values, {field: getattr(info, field) for field in ('st_mtime_ns', 'st_ctime_ns')})
+
+        def fixture_lstat(path):
+            return root_owned(real_lstat(path), path in self.ram.parents)
+
+        def fixture_text(path, *args, **kwargs):
+            if path == Path('/proc/self/mountinfo'):
+                return mounts
+            return real_read_text(path, *args, **kwargs)
+
+        def read_bytes(path):
+            if path == Path('/proc/swaps'):
+                return b'Filename Type Size Used Priority\n'
+            return real_read_bytes(path)
+
+        with mock.patch.object(os, 'geteuid', return_value=0), \
+                mock.patch.object(Path, 'lstat', fixture_lstat), \
+                mock.patch.object(os, 'fstat', side_effect=lambda fd: root_owned(real_fstat(fd))), \
+                mock.patch.object(Path, 'read_text', fixture_text), \
+                mock.patch.object(Path, 'read_bytes', read_bytes):
+            staged = 'umask 077; printf candidate > "$2/prova-$1.img"'
+            legacy = 'umask 077; printf candidate > "$2/legacy-output"; ln "$2/legacy-output" ' + shlex.quote(str(image))
+            for build in (None, staged, legacy):
+                run = M.candidate if build else M.verify
+                for bind in (True, False):
+                    mounts = base_mount + (file_mount if bind else '')
+                    if build is None:
+                        image.write_bytes(b'candidate')
+                        image.chmod(0o600)
+                    with self.subTest(build=build, bind=bind), mock.patch.object(M, 'BUILD', build), \
+                            mock.patch.object(hashlib, 'sha256', wraps=hashlib.sha256) as hashes, \
+                            mock.patch.object(os, 'pread', wraps=os.pread) as reads, \
+                            mock.patch.object(M, 'query', side_effect=['', json.dumps(report)]) as readers:
+                        if bind:
+                            with self.assertRaisesRegex(M.IntegrationError, 'tmpfs'):
+                                run('test')
+                            hashes.assert_not_called()
+                            reads.assert_not_called()
+                            readers.assert_not_called()
+                            self.assertFalse(receipt.exists())
+                            self.assertEqual(image.exists(), build is None)
+                        else:
+                            run('test')
+                            self.assertTrue(hashes.called)
+                            self.assertEqual([c.kwargs['operation'] for c in readers.call_args_list],
+                                             ['Candidate header verification', 'Exitrd payload verification'])
+                            self.assertEqual(json.loads(receipt.read_text()), report)
+                    image.unlink(missing_ok=True)
+                    receipt.unlink(missing_ok=True)
+
+            image.write_bytes(b'candidate')
+            image.chmod(0o600)
+            def change_after_header(argv, **kwargs):
+                if argv[0] == '/bin/bash':
+                    image.write_bytes(b'rewritten')
+                    return ''
+                return json.dumps(report)
+            with mock.patch.object(M, 'query', side_effect=change_after_header), \
+                    self.assertRaisesRegex(M.IntegrationError, 'changed during verification'):
+                M.verify('test')
+            self.assertFalse(receipt.exists())
+
     def test_receipt_requires_both_header_and_exitrd_verification(self):
         result = self.setup_verification()
-        with mock.patch.object(M, 'image_digest', return_value='a' * 64), mock.patch.object(M, 'query', side_effect=['', json.dumps(result)]) as query:
+        with fixture_image_hash('a' * 64), mock.patch.object(M, 'query', side_effect=['', json.dumps(result)]) as query:
             M.verify('test')
         self.assertIn('verify_image "$1"', query.call_args_list[0].args[0][2])
         self.assertEqual(json.loads((self.ram / 'exitrd-checked-test.json').read_text()), result)
@@ -973,7 +1061,7 @@ class IntegrationTests(IntegrationFixture):
         self.setup_verification()
         image, _ = M.kernel_paths('test')
         image.write_bytes(b'owner supplied this candidate')
-        with mock.patch.object(M, 'image_digest', return_value='a' * 64), mock.patch.object(M, 'query', side_effect=M.IntegrationError('header mismatch')) as query:
+        with fixture_image_hash('a' * 64), mock.patch.object(M, 'query', side_effect=M.IntegrationError('header mismatch')) as query:
             with self.assertRaises(M.IntegrationError):
                 M.verify('test')
         self.assertEqual(query.call_count, 1)
@@ -987,7 +1075,7 @@ class IntegrationTests(IntegrationFixture):
             with self.assertRaisesRegex(M.IntegrationError, 'Maintenance preflight') as caught:
                 M.maintenance_guard('test')
         self.assertNotIn('PRIVATE_TEST_BYTES', str(caught.exception))
-        with mock.patch.object(M, 'maintenance_guard'), mock.patch.object(M, 'image_digest', return_value='a' * 64), \
+        with mock.patch.object(M, 'maintenance_guard'), fixture_image_hash('a' * 64), \
                 mock.patch.object(M, 'HEADER_VERIFY', failure):
             with self.assertRaisesRegex(M.IntegrationError, 'Candidate header verification') as caught:
                 M.verify('test')
@@ -1004,7 +1092,7 @@ class IntegrationTests(IntegrationFixture):
             script = 'import sys\nprint("PRIVATE_TEST_BYTES")\nprint(' + repr(error) + ', file=sys.stderr)\nsys.exit(1)\n'
             with self.subTest(error=error[:90], size=len(error)), mock.patch.dict(M.FILES, {'candidate-verify.py': script}), \
                     mock.patch.object(M, 'GUARD', 'true'), mock.patch.object(M, 'HEADER_VERIFY', 'true'), \
-                    mock.patch.object(M, 'image_digest', return_value='a' * 64):
+                    fixture_image_hash('a' * 64):
                 (M.LIB / 'candidate-verify.py').write_text(script)
                 with self.assertRaisesRegex(M.IntegrationError, 'Exitrd payload verification') as caught:
                     M.verify('test')
@@ -1055,7 +1143,7 @@ class IntegrationTests(IntegrationFixture):
                         replacement.replace(image)
                     raise M.IntegrationError('inert invalid payload')
                 with self.subTest(legacy=legacy, replaced=replaced), mock.patch.object(M, 'BUILD', build), \
-                        mock.patch.object(M, 'image_digest', side_effect=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()):
+                        fixture_image_hash():
                     with mock.patch.object(M, 'query', side_effect=fail_payload), \
                             self.assertRaisesRegex(M.IntegrationError, 'invalid payload'):
                         M.candidate('test')
@@ -1087,7 +1175,7 @@ class IntegrationTests(IntegrationFixture):
             replacement.replace(image)
             return json.dumps(result)
         with mock.patch.object(M, 'BUILD', 'printf candidate > "$2/prova-$1.img"'), \
-                mock.patch.object(M, 'image_digest', side_effect=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()), \
+                fixture_image_hash(), \
                 mock.patch.object(M, 'query', side_effect=verify_replacement), \
                 self.assertRaisesRegex(M.IntegrationError, 'no longer owns'):
             M.candidate('test')
@@ -1100,7 +1188,7 @@ class IntegrationTests(IntegrationFixture):
         image, receipt = M.kernel_paths('test')
         result['image_sha256'] = hashlib.sha256(b'candidate').hexdigest()
         with mock.patch.object(M, 'BUILD', 'printf candidate > "$2/prova-$1.img"'), \
-                mock.patch.object(M, 'image_digest', side_effect=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()), \
+                fixture_image_hash(), \
                 mock.patch.object(M, 'query', side_effect=['', json.dumps(result)] * 2):
             with mock.patch.object(M, 'publish_report', side_effect=OSError('inert report write failure')), \
                     self.assertRaisesRegex(OSError, 'report write failure'):
@@ -1113,20 +1201,20 @@ class IntegrationTests(IntegrationFixture):
     def test_rebuilt_candidate_atomically_replaces_only_recognized_stale_receipt(self):
         first = self.setup_verification()
         receipt = self.ram / 'exitrd-checked-test.json'
-        with mock.patch.object(M, 'image_digest', return_value='a' * 64), \
+        with fixture_image_hash('a' * 64), \
                 mock.patch.object(M, 'query', side_effect=['', json.dumps(first)]):
             M.verify('test')
         image, _ = M.kernel_paths('test')
         (self.ram / 'tmp').mkdir()
         second = dict(first, image_sha256=hashlib.sha256(b'rebuilt').hexdigest())
         with mock.patch.object(M, 'BUILD', 'printf rebuilt > "$2/prova-$1.img"'), \
-                mock.patch.object(M, 'image_digest', side_effect=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()), \
+                fixture_image_hash(), \
                 mock.patch.object(M, 'query', side_effect=['', json.dumps(second)]):
             M.candidate('test')
         self.assertEqual(image.read_bytes(), b'rebuilt')
         self.assertEqual(json.loads(receipt.read_text()), second)
         inode = receipt.stat().st_ino
-        with mock.patch.object(M, 'image_digest', return_value=second['image_sha256']), \
+        with fixture_image_hash(second['image_sha256']), \
                 mock.patch.object(M, 'query', side_effect=['', json.dumps(second)]):
             M.verify('test')
         self.assertEqual(receipt.stat().st_ino, inode, 'identical report should be reused')
@@ -1147,7 +1235,7 @@ class IntegrationTests(IntegrationFixture):
                          encoded(dict(result, payload_sha256='c' * 64))):
             with self.subTest(existing=existing):
                 receipt.write_bytes(existing)
-                with mock.patch.object(M, 'image_digest', return_value='a' * 64), \
+                with fixture_image_hash('a' * 64), \
                         mock.patch.object(M, 'query', side_effect=['', json.dumps(result)]):
                     with self.assertRaises(M.IntegrationError) as error:
                         M.verify('test')
@@ -1199,14 +1287,14 @@ if verify_image test; then exit 0; else exit 1; fi
 '''
         for failed in ('none', 'fresh', 'header', 'crypttab', 'expected', 'modules', 'version_only'):
             with self.subTest(failed=failed):
-                result = subprocess.run(['bash', '-eu', '-c', script, 'test-header',
+                result = subprocess.run(['bash', '-p', '-eu', '-c', script, 'test-header',
                                          str(BASE / 'exitrd/header-verify.sh'), str(self.ram), failed],
                                         capture_output=True, timeout=5)
                 self.assertEqual(result.returncode, int(failed != 'none'), result.stderr)
 
     def test_verification_passes_maintenance_lock_to_header_and_payload_readers(self):
         result = self.setup_verification()
-        with mock.patch.object(M, 'image_digest', return_value='a' * 64), \
+        with fixture_image_hash('a' * 64), \
                 mock.patch.object(M, 'query', side_effect=['', json.dumps(result)]) as query:
             M.verify('test', maintenance_lock_fd=37)
         self.assertEqual(query.call_args_list[0].kwargs.get('maintenance_lock_fd'), 37)
@@ -1231,19 +1319,18 @@ if verify_image test; then exit 0; else exit 1; fi
         self.assertEqual(json.loads(receipt.read_text()), second)
         self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
 
-    def test_drift_between_header_and_exitrd_checks_rejects_receipt(self):
+    def test_report_digest_must_match_the_checked_image(self):
         result = self.setup_verification()
-        for hashes, returned in ((['a'*64, 'c'*64], result), (['c'*64], result)):
-            with mock.patch.object(M, 'image_digest', side_effect=hashes), mock.patch.object(M, 'query', side_effect=['', json.dumps(returned)]):
-                with self.assertRaises(M.IntegrationError):
-                    M.verify('test')
-            self.assertFalse((self.ram / 'exitrd-checked-test.json').exists())
+        with fixture_image_hash('c' * 64), mock.patch.object(M, 'query', side_effect=['', json.dumps(result)]):
+            with self.assertRaisesRegex(M.IntegrationError, 'Invalid verifier report'):
+                M.verify('test')
+        self.assertFalse((self.ram / 'exitrd-checked-test.json').exists())
 
     def test_malformed_success_reports_do_not_create_receipt(self):
         correct = self.setup_verification()
         for field, value in [('status','failed'), ('kernel','other'), ('verification','runtime'), ('payload_sha256',None)]:
             bad = dict(correct, **{field:value})
-            with mock.patch.object(M, 'image_digest', return_value='a'*64), mock.patch.object(M, 'query', side_effect=['', json.dumps(bad)]):
+            with fixture_image_hash('a' * 64), mock.patch.object(M, 'query', side_effect=['', json.dumps(bad)]):
                 with self.assertRaises(M.IntegrationError):
                     M.verify('test')
             self.assertFalse((self.ram / 'exitrd-checked-test.json').exists())

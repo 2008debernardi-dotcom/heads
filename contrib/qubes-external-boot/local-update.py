@@ -670,11 +670,9 @@ def restore(path, *, publications=None):
     for p in ordered(old):
         if p == gate_paths()[1]:
             sync_source_directories(old)
-            if publications is not None:
-                # A nonparticipating dependency may have changed during recovery.
-                # Detect it while the entrypoints under our control are still gated.
-                for source in old.keys() - gates:
-                    need(matches_backup(source), f'Later change at {source}; reconcile it before reopening gates.')
+            # Even a file that already matched the backup can change during recovery.
+            for source in old.keys() - gates:
+                need(matches_backup(source), f'Later change at {source}; reconcile it before reopening gates.')
         if p in owned and current_data[p] != old[p]:
             replace_file(p, old[p], record['files'][str(p)]['mode'], expected=current_data[p], backup=path,
                          publications=publications)
@@ -744,16 +742,23 @@ def apply(path=None):
             for p in gate_paths():
                 replace_file(p, GATE, modes[p], expected=old[p], backup=path, publications=publications)
             idle()  # All new CLI/build entrants now meet a gate.
+
+            def matches_target(source):
+                return (core.trusted_bytes(source) == new[source]
+                        and stat.S_IMODE(source.lstat().st_mode) == modes[source])
+
             for p in ordered(new):
                 if p == gate_paths()[1]:
                     sync_source_directories(new)
+                    for source in sorted(new.keys() - gate_paths()):
+                        need(matches_target(source),
+                             f'Source changed at {source}. Reconcile its contents and permissions before recovery.')
                 expected = GATE if p in gate_paths() else old[p]
                 if expected != new[p]:
                     replace_file(p, new[p], modes[p], expected=expected, backup=path, publications=publications)
             need(core.host_check() == 'reviewed-r6-hardened', 'The updated profile was not recognized.')
             check_exitrd_inventory()
-            need(all(core.trusted_bytes(p) == b and stat.S_IMODE(p.lstat().st_mode) == modes[p]
-                     for p,b in new.items()) and auto_state() == auto, 'Final code verification failed.')
+            need(all(matches_target(p) for p in new) and auto_state() == auto, 'Final code verification failed.')
             record['state'] = 'applied'
             write_record(path, record)
         except SourceChanged:

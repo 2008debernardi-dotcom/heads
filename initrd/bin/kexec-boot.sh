@@ -243,13 +243,26 @@ if [[ $pause_for_usb == y ]]; then
 		return 1
 	}
 
-	if ! cd / || ! umount /boot; then
+	usb_kernel_pending=y
+	unload_usb_kernel() {
+		usb_kernel_pending=n
 		kexec -u || WARN "Could not unload the staged kernel"
+	}
+	unload_pending_usb_kernel() {
+		if [[ $usb_kernel_pending == y ]]; then
+			unload_usb_kernel || :
+		fi
+	}
+	# A successful exec replaces the shell without running its EXIT handlers.
+	at_exit unload_pending_usb_kernel
+
+	if ! cd / || ! umount /boot; then
+		unload_usb_kernel
 		DIE "Could not unmount /boot. Leave the USB drive connected."
 	fi
 	console=${HEADS_TTY:-/dev/console}
 	if ! confirm_usb_removal <"$console" >"$console"; then
-		kexec -u || WARN "Could not unload the staged kernel"
+		unload_usb_kernel
 		DIE "USB removal was not confirmed. Boot stopped."
 	fi
 fi

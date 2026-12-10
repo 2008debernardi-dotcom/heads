@@ -160,6 +160,7 @@ class GuardedCleanupTests(SubreaperTestCase):
                 mock.patch.object(M.os, 'killpg', side_effect=delayed_worker), \
                 mock.patch.object(M, 'BUILD_STOP_TIMEOUT', .1), \
                 mock.patch.object(M, 'BUILD', build), mock.patch.object(M, 'RAM', self.root), \
+                mock.patch.object(M, 'AUTO', self.root / '98-v56-exitrd.conf'), \
                 mock.patch.object(M, 'maintenance_guard'), mock.patch.object(M, 'check_components'):
             with self.assertRaises(M.BuildNotStopped) as caught:
                 M.candidate('test')

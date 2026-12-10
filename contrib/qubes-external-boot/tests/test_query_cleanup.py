@@ -305,7 +305,14 @@ class QueryCleanupTests(SubreaperTestCase):
             'm=importlib.util.module_from_spec(s); s.loader.exec_module(m)\n'
             f'fd=os.open({str(lock)!r},os.O_RDWR|os.O_CREAT,0o600); fcntl.flock(fd,fcntl.LOCK_EX)\n'
             f'm.LIB=Path({str(self.root)!r}); m.HEADER_VERIFY=":"\n'
-            'm.check_components=lambda:None; m.maintenance_guard=lambda k:None; m.image_digest=lambda p:"a"*64\n'
+            'from contextlib import nullcontext\n'
+            'm.check_components=lambda:None; m.maintenance_guard=lambda k:None; m.checked_image_hash=lambda p,k:nullcontext("a"*64)\n'
+            'real_query = m.query\n'
+            'def fixture_query(argv, **kwargs):\n'
+            ' if argv[1:3] == ["-I", str(m.LIB / "candidate-verify.py")]:\n'
+            '  argv = [sys.executable, *argv[1:]]\n'
+            ' return real_query(argv, **kwargs)\n'
+            'm.query = fixture_query\n'
             f'm.check_candidate("test",Path({str(image)!r}),fd)\n')
         existing_children = self.direct_children()
         process = subprocess.Popen([sys.executable, '-B', str(controller)], start_new_session=True,

@@ -1532,6 +1532,44 @@ class LocalUpdateTests(unittest.TestCase):
             M.apply(self.backup)
         self.assertEqual(M.check()['state'], 'current')
 
+    def test_apply_keeps_gates_closed_if_a_retained_dependency_changes(self):
+        self.assert_retained_dependency_conflict_blocks_reopening(M.apply, 'applying')
+
+    def test_explicit_rollback_keeps_gates_closed_if_a_retained_dependency_changes(self):
+        self.assert_retained_dependency_conflict_blocks_reopening(M.rollback, 'rolling-back')
+
+    def assert_retained_dependency_conflict_blocks_reopening(self, operation, expected_state):
+        self.installed_trial_sources()
+        source = M.core.LIB / 'payload-builder.py'
+        before = self.snapshot()
+        contents, mode = before[source]
+        sync = M.sync_source_directories
+        for change, data, permissions in (('contents', contents + b'# local note\n', mode),
+                                          ('permissions', contents, 0o600)):
+            backup = M.BACKUP_ROOT / change
+            if operation is M.rollback:
+                M.apply(backup)
+
+            def save_local_edit(paths):
+                sync(paths)
+                source.write_bytes(data)
+                source.chmod(permissions)
+
+            with contextlib.redirect_stderr(io.StringIO()) as diagnostics, \
+                    mock.patch.object(M, 'sync_source_directories', side_effect=save_local_edit), \
+                    self.assertRaises(M.core.IntegrationError) as stopped:
+                operation(backup)
+            with self.subTest(change=change):
+                self.assertEqual(M.load_backup(backup)['state'], expected_state)
+                self.assertEqual(self.snapshot()[source], (data, permissions))
+                self.assertTrue(all(p.read_bytes() == M.GATE for p in M.gate_paths()))
+                message = str(stopped.exception) if operation is M.rollback else diagnostics.getvalue()
+                self.assertIn(str(source), message)
+            source.write_bytes(contents)
+            source.chmod(mode)
+            M.rollback(backup)
+            self.assertEqual(self.snapshot(), before)
+
     def test_rollback_retry_syncs_retained_library_before_reopening_gates(self):
         before = self.snapshot()
         M.apply(self.backup)

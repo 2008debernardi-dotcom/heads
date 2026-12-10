@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import uuid
 
 FILES = {}  # populated by make-delivery.py
@@ -803,28 +804,17 @@ def maintenance_guard(kernel, *, for_build=False):
             raise IntegrationError('Trial scratch must be a private root-owned directory on the maintenance RAM mount.')
 
 
-def image_digest(path):
-    trusted_parents(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, 'rb') as stream:
-        before = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
-                or before.st_nlink != 1 or before.st_mode & 0o077
-                or not 0 < before.st_size <= 1024 * 1024 * 1024):
-            raise IntegrationError('Candidate is not a private regular file.')
-        digest = hashlib.sha256()
-        total = 0
-        while block := stream.read(1024 * 1024):
-            total += len(block)
-            if total > 1024 * 1024 * 1024:
-                raise IntegrationError('Candidate exceeds the size limit.')
-            digest.update(block)
-        after = os.fstat(stream.fileno())
-        fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
-        current = path.lstat()
-        if any(getattr(before, field) != getattr(item, field) for item in (after, current) for field in fields):
-            raise IntegrationError('Candidate changed during the read.')
-        return digest.hexdigest()
+@contextmanager
+def checked_image_hash(image, kernel):
+    # Use the verifier embedded in this delivery, including its mount and inode
+    # checks, before the controller or its header reader reads the candidate.
+    verifier = types.ModuleType('_v56_embedded_candidate_verifier')
+    exec(compile(FILES['candidate-verify.py'], '<embedded candidate verifier>', 'exec'), verifier.__dict__)
+    try:
+        with verifier.checked_image(image, kernel) as (_, digest):
+            yield digest
+    except verifier.VerifyError as error:
+        raise IntegrationError(str(error)) from error
 
 
 def valid_report(result, kernel):
@@ -880,21 +870,19 @@ def publish_report(receipt, result):
 def check_candidate(kernel, image, maintenance_lock_fd):
     check_components()
     maintenance_guard(kernel)
-    original_digest = image_digest(image)
-    query(['/bin/bash', '-c', HEADER_VERIFY, 'exitrd-header-verify', kernel], timeout=120,
-          maintenance_lock_fd=maintenance_lock_fd, operation='Candidate header verification')
-    verifier = ['/usr/bin/python3', '-I', str(LIB / 'candidate-verify.py'),
-                '--image', str(image), '--kernel', kernel, '--supervised']
-    if maintenance_lock_fd is not None:
-        verifier += ['--maintenance-lock-fd', str(maintenance_lock_fd)]
-    result = json.loads(query(verifier, timeout=240, supervised=True, maintenance_lock_fd=maintenance_lock_fd,
-                              operation='Exitrd payload verification'))
-    if not valid_report(result, kernel) or result['image_sha256'] != original_digest:
-        raise IntegrationError('Invalid verifier report.')
-    check_components()
-    maintenance_guard(kernel)
-    if image_digest(image) != original_digest:
-        raise IntegrationError('Candidate changed after verification.')
+    with checked_image_hash(image, kernel) as original_digest:
+        query(['/bin/bash', '-c', HEADER_VERIFY, 'exitrd-header-verify', kernel], timeout=120,
+              maintenance_lock_fd=maintenance_lock_fd, operation='Candidate header verification')
+        verifier = ['/usr/bin/python3', '-I', str(LIB / 'candidate-verify.py'),
+                    '--image', str(image), '--kernel', kernel, '--supervised']
+        if maintenance_lock_fd is not None:
+            verifier += ['--maintenance-lock-fd', str(maintenance_lock_fd)]
+        result = json.loads(query(verifier, timeout=240, supervised=True, maintenance_lock_fd=maintenance_lock_fd,
+                                  operation='Exitrd payload verification'))
+        if not valid_report(result, kernel) or result['image_sha256'] != original_digest:
+            raise IntegrationError('Invalid verifier report.')
+        check_components()
+        maintenance_guard(kernel)
     return result
 
 

@@ -229,7 +229,10 @@ restore_oem_boot_on_exit() {
 
 remount_oem_boot() {
 	local mode=$1 pinned=$2 restrictions=$3
+	local -a mount_flags=()
 	if [[ $mode == rw ]]; then
+		# Require writes for signing. BusyBox may otherwise retry read-only.
+		mount_flags=(-w)
 		require_oem_boot_mount
 		[[ $pinned -ef /boot ]] || whiptail_error_die "The boot mount changed before signing."
 		at_exit restore_oem_boot_on_exit "$pinned" "$oem_usb_boot" "$restrictions"
@@ -237,7 +240,7 @@ remount_oem_boot() {
 	fi
 	# BusyBox passes this fd path to the kernel. Resolving it to /boot
 	# first could remount a replacement filesystem on the error path.
-	busybox mount -o "remount,$mode$restrictions" "$oem_usb_boot" "$pinned" ||
+	busybox mount "${mount_flags[@]}" -o "remount,$mode$restrictions" "$oem_usb_boot" "$pinned" ||
 		whiptail_error_die "Unable to remount $oem_usb_boot $mode."
 	[[ $mode != ro ]] || unset oem_writable_boot
 	if [[ ! $pinned -ef /boot ]] || ! oem_boot_mount_readable; then

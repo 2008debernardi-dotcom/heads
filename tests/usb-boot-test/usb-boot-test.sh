@@ -427,7 +427,7 @@ oem_target_case() {
 	printf '%s %s ext4 ro 0 0\n' "$CONFIG_BOOT_DEV" "$TEST_FS/boot" > "$TEST_FS/proc/mounts"
 	if [[ $mode == loader ]]; then
 		: > "$TEST_FS/proc/mounts"
-	elif [[ $mode == remount-unreadable ]]; then
+	elif [[ $mode == remount-unreadable || $mode == write-protected ]]; then
 		printf 'existing signature\n' > "$WORK/original.sig"
 		cp "$WORK/original.sig" "$TEST_FS/boot/kexec.sig"
 	elif [[ $mode == bls ]]; then
@@ -516,6 +516,8 @@ STUB
 		printf "%s 1 8:1 / %s ro%s - ext4 %s ro\n" "$mount_id" "$TEST_FS/boot" "$OEM_TEST_RESTRICTIONS" "$mount_source" >> "$TEST_FS/proc/self/mountinfo"
 		mount() {
 			event "mount $*"
+			local require_rw=n
+			if [[ $1 == -w ]]; then require_rw=y; shift; fi
 			if [[ $2 == remount,* ]]; then
 				local flags= flag direction
 				case ",$2," in *,rw,*) direction=rw ;; *,ro,*) direction=ro ;; *) return 98 ;; esac
@@ -527,7 +529,11 @@ STUB
 				else
 					event "replacement ${2#remount,}"
 				fi
-				if [[ $direction == rw && $OEM_TEST_CASE == remount-loss ]]; then
+				if [[ $direction == rw && $OEM_TEST_CASE == write-protected ]]; then
+					# BusyBox can retry a failed rw remount as ro unless -w was explicit.
+					[[ $require_rw == n ]] || return 1
+					event fallback-ro
+				elif [[ $direction == rw && $OEM_TEST_CASE == remount-loss ]]; then
 					mv "$TEST_FS/boot" "$WORK/original-boot"
 					mkdir -p "$TEST_FS/boot/grub"
 					echo untouched > "$TEST_FS/boot/kexec.sig"
@@ -594,6 +600,11 @@ STUB
 		case $mode in
 			foreign-fd)
 				if grep -q '^mount .*remount' "$TEST_EVENTS"; then return 1; fi ;;
+			write-protected)
+				grep -Fxq "original rw$restrictions" "$TEST_EVENTS"
+				grep -Fxq "original ro$restrictions" "$TEST_EVENTS"
+				cmp "$WORK/original.sig" "$TEST_FS/boot/kexec.sig"
+				if grep -Fxq fallback-ro "$TEST_EVENTS"; then return 1; fi ;;
 			remount-loss|remount-unreadable)
 				grep -Fxq "original rw$restrictions" "$TEST_EVENTS"
 				grep -Fxq "original ro$restrictions" "$TEST_EVENTS"
@@ -623,6 +634,7 @@ test_oem_configured_mount_changed_before_save() { oem_target_case before-save; }
 test_oem_configured_mount_changed_before_write() { oem_target_case before-write; }
 test_oem_configured_mount_changed_during_remount() { oem_target_case remount-loss ,noexec; }
 test_oem_unreadable_after_rw_restores_ro() { oem_target_case remount-unreadable; }
+test_oem_refuses_write_protected_boot_before_signing() { oem_target_case write-protected ,noexec,nodev,nosuid; }
 test_oem_refuses_wrong_pinned_mount() { oem_target_case foreign-fd; }
 test_oem_configured_mount_replaced_while_writing() { oem_target_case writing ,noexec,nodev,nosuid; }
 test_oem_remount_retains_restrictions() { oem_target_case stable ,noexec,nodev,nosuid; }
@@ -1032,7 +1044,21 @@ STUB
 	printf '10 1 8:3 / %s ro - ext4 /dev/sdb3 ro\n' "$HANDOFF_BOOT" > "$TEST_FS/proc/self/mountinfo"
 	if [[ $scenario == unknown || $scenario == dry-run ]]; then : > "$TEST_FS/proc/self/mountinfo"; fi
 	# Use a real terminal for confirmation. Ctrl-D gives read an EOF.
-	if [[ $scenario == usb || $scenario == eof ]]; then
+	if [[ $scenario == term ]]; then
+		# Keep the PTY input open and signal the loader only once its prompt is visible.
+		coproc {
+			SHELL=/bin/sh timeout 10s script -qefc \
+				'echo $$ > "$WORK/handoff-pid"; exec bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY"' /dev/null
+		}
+		local runner=$COPROC_PID output=${COPROC[0]} line
+		while IFS= read -r line; do
+			printf '%s\n' "$line"
+			if [[ $line == *'Remove the USB boot drive'* ]]; then
+				kill -TERM "$(<"$WORK/handoff-pid")"
+			fi
+		done <&"$output" > "$WORK/console"
+		wait "$runner" || rc=$?
+	elif [[ $scenario == usb || $scenario == eof ]]; then
 		printf '%b' "$input" | timeout 10s script -qec \
 			'bash "$WORK/kexec-boot.sh" -b "$HANDOFF_BOOT" -e "$HANDOFF_ENTRY"' /dev/null > "$WORK/console" || rc=$?
 	else
@@ -1043,7 +1069,7 @@ STUB
 	if [[ $scenario == dry-run ]]; then
 		grep -Fxq "$HANDOFF_BOOT/initrd.img" "$WORK/console"
 	fi
-	if [[ $scenario == usb || $scenario == eof ]]; then
+	if [[ $scenario == usb || $scenario == eof || $scenario == term ]]; then
 		grep -Fq 'Remove the USB boot drive' "$WORK/console"
 	else
 		! grep -Fq 'Remove the USB boot drive' "$WORK/console"
@@ -1099,6 +1125,7 @@ for test in test_optional_load_never_prompts test_seal_after_failed_discovery te
 	test_oem_configured_loader_failure_is_fatal test_oem_configured_mount_lost_after_tree_check \
 	test_oem_configured_mount_changed_before_save test_oem_configured_mount_changed_before_write \
 	test_oem_configured_mount_changed_during_remount test_oem_unreadable_after_rw_restores_ro test_oem_refuses_wrong_pinned_mount \
+	test_oem_refuses_write_protected_boot_before_signing \
 	test_oem_configured_mount_replaced_while_writing test_oem_remount_retains_restrictions test_oem_configured_signing_with_stable_target \
 	test_oem_configured_signing_rejects_bad_names test_oem_configured_bls_paths test_bls_path_prefix_component test_oem_early_signed_usb test_oem_early_unsigned_usb test_oem_early_blank_configured_usb_skips_other_disks \
 	test_oem_early_unreadable_directory test_oem_rejects_changed_boot_before_signing \
@@ -1131,7 +1158,7 @@ for test in test_optional_load_never_prompts test_seal_after_failed_discovery te
 done
 export -f test_usb_removal_pause events_are
 loaded=$'kexec -l\ntpm kexec_finalize\n'
-for scenario in usb internal disabled storage-off non-xen dry-run unknown load-failed unmount-failed eof; do
+for scenario in usb internal disabled storage-off non-xen dry-run unknown load-failed unmount-failed eof term; do
 	reset_fixture
 	expected_status=0
 	case $scenario in
@@ -1140,6 +1167,7 @@ for scenario in usb internal disabled storage-off non-xen dry-run unknown load-f
 	dry-run) expected='' ;;
 	unknown) expected=$'fatal\n'; expected_status=71 ;;
 	load-failed) expected=$'kexec -l\nfatal\n'; expected_status=71 ;;
+	term) expected="$loaded"$'umount\nkexec -u\n'; expected_status=143 ;;
 	unmount-failed|eof) expected="$loaded"$'umount\nkexec -u\nfatal\n'; expected_status=71 ;;
 	esac
 	if bash -e -o pipefail -c 'test_usb_removal_pause "$@"' _ "$scenario" "$expected" "$expected_status" > "$WORK/result" 2>&1; then
